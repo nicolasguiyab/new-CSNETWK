@@ -1,9 +1,14 @@
 package game;
 
-import java.util.*;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 public class DraftManager {
 
@@ -46,12 +51,8 @@ public class DraftManager {
     private Phase phase = Phase.IDLE;
 
     private final Set<Integer> activePeers = new HashSet<>();
-
-    private final Map<Integer, String> commitments =
-            new HashMap<>();
-
-    private final Map<Integer, CardReveal> reveals =
-            new HashMap<>();
+    private final Map<Integer, String> commitments = new HashMap<>();
+    private final Map<Integer, CardReveal> reveals = new HashMap<>();
 
     public synchronized void beginTurn(
             int age,
@@ -117,7 +118,6 @@ public class DraftManager {
         }
 
         commitments.put(peerId, commitment);
-
         return true;
     }
 
@@ -158,7 +158,6 @@ public class DraftManager {
         }
 
         reveals.put(peerId, reveal);
-
         return true;
     }
 
@@ -211,23 +210,12 @@ public class DraftManager {
 
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
-    /**
-     * Generates a fresh 16-byte random nonce,
-     * represented as 32 hexadecimal characters.
-     */
     public static String generateNonce() {
         byte[] nonce = new byte[16];
         SECURE_RANDOM.nextBytes(nonce);
-
         return bytesToHex(nonce);
     }
 
-    /**
-     * Computes the SHA-256 commitment.
-     *
-     * RFC formula:
-     * SHA256(card_id || action || nonce)
-     */
     public static String computeCommitment(
             String cardId,
             String action,
@@ -249,15 +237,11 @@ public class DraftManager {
 
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
-
             String combined = cardId + action + nonce;
-
             byte[] hash = digest.digest(
                     combined.getBytes(StandardCharsets.UTF_8)
             );
-
             return bytesToHex(hash);
-
         } catch (Exception e) {
             throw new IllegalStateException(
                     "Could not calculate SHA-256 commitment.", e
@@ -267,11 +251,9 @@ public class DraftManager {
 
     private static String bytesToHex(byte[] bytes) {
         StringBuilder result = new StringBuilder();
-
         for (byte b : bytes) {
             result.append(String.format("%02x", b & 0xFF));
         }
-
         return result.toString();
     }
 
@@ -340,12 +322,7 @@ public class DraftManager {
         }
 
         String nonce = generateNonce();
-
-        String commitment = computeCommitment(
-                cardId,
-                action,
-                nonce
-        );
+        String commitment = computeCommitment(cardId, action, nonce);
 
         localSelection = new LocalSelection(
                 cardId,
