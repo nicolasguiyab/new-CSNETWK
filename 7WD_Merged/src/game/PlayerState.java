@@ -1,4 +1,3 @@
-
 package game;
 
 import data.ResourceType;
@@ -6,6 +5,7 @@ import data.Card;
 import data.CardDatabase;
 import data.ResourceProduction;
 import data.WonderBoard;
+import data.WonderStage;
 
 import java.util.EnumMap;
 import java.util.Map;
@@ -15,12 +15,15 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.Collections;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class PlayerState {
 
     private final int peerId;
     private int coins = 3;
     private int completedWonderStages = 0;
+    private final List<Integer> militaryTokens = new ArrayList<>();
 
     private final Map<ResourceType, Integer> resources =
             new EnumMap<>(ResourceType.class);
@@ -73,6 +76,56 @@ public class PlayerState {
 
     public void incrementCompletedWonderStages() {
         completedWonderStages++;
+    }
+
+    public void addMilitaryToken(int tokenValue) {
+        militaryTokens.add(tokenValue);
+    }
+
+    public List<Integer> getMilitaryTokens() {
+        return Collections.unmodifiableList(militaryTokens);
+    }
+
+    public int getMilitaryScore() {
+        int total = 0;
+        for (int token : militaryTokens) {
+            total += token;
+        }
+        return total;
+    }
+
+    /**
+     * Computes this player's total military shields from built Red cards
+     * and completed Wonder stages (RFC Section 7.10).
+     */
+    public int getTotalShields(WonderBoard wonderBoard) {
+        int shields = 0;
+
+        for (Card card : builtCardDetails.values()) {
+            shields += extractShields(card.getEffectText());
+        }
+
+        if (wonderBoard != null) {
+            for (WonderStage stage : wonderBoard.getStages()) {
+                if (stage.getStageIndex() <= completedWonderStages) {
+                    shields += extractShields(stage.getEffectText());
+                }
+            }
+        }
+
+        return shields;
+    }
+
+    private int extractShields(String effectText) {
+        if (effectText == null || effectText.isBlank()) {
+            return 0;
+        }
+        Matcher m = Pattern.compile("(\\d+)\\s+[Ss]hield").matcher(effectText);
+        int sum = 0;
+        while (m.find()) {
+            sum += Integer.parseInt(m.group(1));
+        }
+        return sum;
     }
 
     public int getResourceCount(ResourceType resource) {
@@ -151,7 +204,6 @@ public class PlayerState {
         return missing;
     }
 
-
     public boolean canAffordResources(
             Map<ResourceType, Integer> requiredResources,
             CardDatabase database,
@@ -161,13 +213,11 @@ public class PlayerState {
             return false;
         }
 
-        // Start with the required resources.
         Map<ResourceType, Integer> remainingCost =
                 new EnumMap<>(ResourceType.class);
 
         remainingCost.putAll(requiredResources);
 
-        // Account for fixed production.
         Map<ResourceType, Integer> production =
                 getFixedProduction(database, wonderBoard);
 
@@ -184,7 +234,6 @@ public class PlayerState {
             );
         }
 
-        // Account for flexible production.
         List<Set<ResourceType>> flexibleOptions =
                 getFlexibleProduction(database);
 
@@ -194,7 +243,6 @@ public class PlayerState {
                 0
         );
     }
-
 
     public Map<ResourceType, Integer> getMissingProductionResources(
             Map<ResourceType, Integer> requiredResources,
@@ -210,7 +258,6 @@ public class PlayerState {
 
         remainingCost.putAll(requiredResources);
 
-        // Subtract fixed production.
         Map<ResourceType, Integer> fixedProduction =
                 getFixedProduction(database, wonderBoard);
 
@@ -227,7 +274,6 @@ public class PlayerState {
             );
         }
 
-        // Use flexible production where possible.
         List<Set<ResourceType>> flexibleOptions =
                 getFlexibleProduction(database);
 
@@ -270,7 +316,6 @@ public class PlayerState {
             return;
         }
 
-        // Option 1: Leave this flexible production unused.
         findBestFlexibleAllocation(
                 flexibleOptions,
                 remainingCost,
@@ -278,7 +323,6 @@ public class PlayerState {
                 bestMissing
         );
 
-        // Option 2: Assign it to one of its possible resources.
         for (ResourceType resource : flexibleOptions.get(index)) {
 
             int needed = remainingCost.getOrDefault(resource, 0);
@@ -299,7 +343,6 @@ public class PlayerState {
             remainingCost.put(resource, needed);
         }
     }
-
 
     public boolean canAfford(Card card) {
 
@@ -322,7 +365,6 @@ public class PlayerState {
         Map<ResourceType, Integer> production =
                 new EnumMap<>(ResourceType.class);
 
-        // Include the Wonder's starting resource.
         if (wonderBoard != null &&
                 wonderBoard.getStartingResource() != null) {
 
@@ -378,13 +420,11 @@ public class PlayerState {
             Map<ResourceType, Integer> remainingCost,
             int index) {
 
-        // All flexible production sources have been considered.
         if (index >= flexibleOptions.size()) {
             return remainingCost.values().stream()
                     .allMatch(quantity -> quantity <= 0);
         }
 
-        // Try each resource that this production source can produce.
         for (ResourceType resource : flexibleOptions.get(index)) {
 
             int needed = remainingCost.getOrDefault(resource, 0);
@@ -393,7 +433,6 @@ public class PlayerState {
                 continue;
             }
 
-            // Use this flexible source for the selected resource.
             remainingCost.put(resource, needed - 1);
 
             if (canCoverFlexibleResources(
@@ -405,11 +444,9 @@ public class PlayerState {
                 return true;
             }
 
-            // Restore the resource cost before trying another choice.
             remainingCost.put(resource, needed);
         }
 
-        // This production source may also be left unused.
         return canCoverFlexibleResources(
                 flexibleOptions,
                 remainingCost,
@@ -425,21 +462,17 @@ public class PlayerState {
             return false;
         }
 
-        // Check whether the card can be built for free through chaining.
         if (card.canChainFrom(getBuiltCards())) {
             return true;
         }
 
-        // Check coin cost.
         if (coins < card.getCoinCost()) {
             return false;
         }
 
-        // Get the player's fixed production.
         Map<ResourceType, Integer> production =
                 getFixedProduction(database, wonderBoard);
 
-        // Calculate the remaining resource requirements.
         Map<ResourceType, Integer> remainingCost =
                 new EnumMap<>(ResourceType.class);
 
@@ -458,11 +491,9 @@ public class PlayerState {
             );
         }
 
-        // Get the player's flexible production choices.
         List<Set<ResourceType>> flexibleOptions =
                 getFlexibleProduction(database);
 
-        // Check whether flexible production covers the remaining costs.
         return canCoverFlexibleResources(
                 flexibleOptions,
                 remainingCost,
@@ -481,7 +512,6 @@ public class PlayerState {
 
         int quantity = 0;
 
-        // The Wonder's starting resource can be offered.
         if (wonderBoard != null
                 && wonderBoard.getStartingResource() == resource) {
             quantity++;
@@ -506,7 +536,6 @@ public class PlayerState {
 
         return quantity;
     }
-
 
     public int getTradingPrice(
             ResourceType resource,
@@ -537,9 +566,10 @@ public class PlayerState {
         boolean isRawResource = resource.isRawMaterial();
         boolean isManufactured = resource.isManufacturedGood();
 
-        // Olympia Wonder, Side B:
+        // Olympia Wonder, Side B (Stage 1):
         // Raw resources from either neighbor cost 1 coin.
         if (isRawResource
+                && completedWonderStages >= 1
                 && wonderBoard != null
                 && "Olympia".equalsIgnoreCase(wonderBoard.getBoardName())
                 && "B".equalsIgnoreCase(wonderBoard.getSide())) {
@@ -568,5 +598,4 @@ public class PlayerState {
 
         return 2;
     }
-
 }
