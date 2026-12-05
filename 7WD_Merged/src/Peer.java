@@ -9,6 +9,7 @@ import data.WonderStage;
 
 import lobby.*;
 
+import network.DisconnectionManager;
 import network.ReceivedMessage;
 import network.ReliableUDPTransport;
 
@@ -29,7 +30,7 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.*;
 import java.util.concurrent.*;
-
+import java.util.function.Consumer;
 
 public class Peer {
 
@@ -39,7 +40,6 @@ public class Peer {
     private final byte[] sessionId;
     private final String localLobbyPeerId;
     private final boolean useBothWonderSides;
-
 
     private int localManifestPeerId = -1;
     private volatile boolean verbose;
@@ -54,14 +54,23 @@ public class Peer {
 
     private DatagramSocket gameSocket;
     private ReliableUDPTransport transport;
+    private DisconnectionManager disconnectionManager;
+    private Consumer<String> chatListener;
     private RandomnessCeremony randomnessCeremony;
     private RingAssignment ringAssignment;
     private final DraftManager draftManager = new DraftManager();
     private WonderBoard localWonderBoard;
     private List<String> currentHand = List.of();
+    private List<String> age2Deck = List.of();
+    private List<String> age3Deck = List.of();
     private int currentAge = 0;
     private PendingBuild pendingBuild;
     private GameManager gameManager;
+
+    // AGE_END synchronization
+    private final Map<Integer, Integer> ageEndShields = new ConcurrentHashMap<>();
+    private boolean localAgeEndSent = false;
+
     // HAND_PASS synchronization
     private final Set<Integer> receivedHandPasses = new HashSet<>();
     private boolean localHandPassSent = false;
@@ -127,7 +136,7 @@ public class Peer {
     public void start() throws Exception {
         System.out.println("=== 7WD PEER (" + displayName + ") | Port: " + gamePort + " | Verbose: " + verbose + " ===");
         lobbyService.start();
-        System.out.println("Commands: /roster | /start | /sessions | /ring | /send <peerId> <msg> | /group <msg> | /verbose on|off | /quit");
+        System.out.println("Commands: /roster | /start | /sessions | /ring | /hand | /draft start | /choose | /gamestate | /send | /group | /timeout | /error | /verbose on|off | /quit");
     }
 
     private void onLobbyClosed(Map<Integer, PeerInfo> manifest) {
@@ -147,7 +156,6 @@ public class Peer {
                 }
             }
 
-            // Initialize a game state for every player in the manifest.
             gameManager.initializePlayers(manifest.keySet());
 
             System.out.println(
@@ -159,6 +167,9 @@ public class Peer {
             gameSocket = new DatagramSocket(gamePort);
             transport = new ReliableUDPTransport(gameSocket, sessionId, localManifestPeerId, verbose);
             transport.setOnChannelFailed(this::handleChannelFailed);
+
+            disconnectionManager = new DisconnectionManager(localManifestPeerId, sessionManager, transport);
+            disconnectionManager.setOnPeerDisconnected(this::handleConsensusPeerDisconnected);
 
             randomnessCeremony = new RandomnessCeremony(
                     localManifestPeerId, sessionManager, transport, useBothWonderSides, cardDatabase
@@ -178,12 +189,52 @@ public class Peer {
     private void handleChannelFailed(String channelKey) {
         PeerSession failed = sessionManager.getSessionByChannelKey(channelKey);
         if (failed != null && !failed.isDisconnected()) {
-            failed.markDisconnected();
-            System.out.println("[DISCONNECTED] Peer " + failed.getManifestPeerId() + " (" + failed.getDisplayName() + ") failed channel.");
-            checkHelloBarrierAndStartCeremony();
-            if (randomnessCeremony != null) {
-                randomnessCeremony.onPeerDisconnected(failed.getManifestPeerId());
+            System.out.println("[CHANNEL TIMEOUT] Peer " + failed.getManifestPeerId()
+                    + " (" + failed.getDisplayName() + ") exceeded RETRY_MAX. Starting consensus check...");
+            if (disconnectionManager != null) {
+                disconnectionManager.reportTimeout(failed.getManifestPeerId(), "Reliable UDP channel retry limit exceeded");
+            } else {
+                handleConsensusPeerDisconnected(failed.getManifestPeerId());
             }
+        }
+    }
+
+    private void handleConsensusPeerDisconnected(int peerId) {
+        PeerSession session = sessionManager.getSession(String.valueOf(peerId));
+        if (session != null && !session.isDisconnected()) {
+            session.markDisconnected();
+        }
+        System.out.println("[DISCONNECTED] Peer " + peerId + " removed from active game.");
+
+        checkHelloBarrierAndStartCeremony();
+        if (randomnessCeremony != null) {
+            randomnessCeremony.onPeerDisconnected(peerId);
+        }
+
+        if (pendingResourceRequests.containsKey(peerId)) {
+            ResourceRequest req = pendingResourceRequests.remove(peerId);
+            if (req != null && req.timeoutTask != null) {
+                req.timeoutTask.cancel(false);
+            }
+            if (pendingBuild != null) {
+                pendingBuild.waitingForSellers.remove(peerId);
+                requestResourcesForPendingBuild();
+            }
+        }
+
+        draftManager.removeActivePeer(peerId);
+        if (draftManager.getPhase() == DraftManager.Phase.COMMIT && draftManager.allCommitsReceived()) {
+            if (draftManager.beginRevealPhase()) {
+                broadcastCardReveal();
+            }
+        } else if (draftManager.getPhase() == DraftManager.Phase.REVEAL && draftManager.allRevealsReceived()) {
+            resolveLocalRevealAndAnnounce();
+        }
+
+        trySendHandPass();
+        tryCompleteHandPass();
+        if (localAgeEndSent && currentAge > 0) {
+            tryCompleteAgeEnd(currentAge);
         }
     }
 
@@ -210,9 +261,11 @@ public class Peer {
         randomnessCeremony.start();
     }
 
-
     private void onCeremonyComplete(RingAssignment assignment) {
         this.ringAssignment = assignment;
+        if (disconnectionManager != null) {
+            disconnectionManager.setRingAssignment(assignment);
+        }
 
         if (!cardDatabase.getAllWonderBoardNames().isEmpty()) {
 
@@ -226,18 +279,17 @@ public class Peer {
                     myWonder.side()
             );
 
-            // Generate the deterministic Age decks.
             List<String> age1Deck = assignment.shuffleAgeDeck(
                     1,
                     cardDatabase.buildDeckForAge(1, playerCount, null)
             );
 
-            List<String> age2Deck = assignment.shuffleAgeDeck(
+            this.age2Deck = assignment.shuffleAgeDeck(
                     2,
                     cardDatabase.buildDeckForAge(2, playerCount, null)
             );
 
-            List<String> age3Deck = assignment.shuffleAgeDeck(
+            this.age3Deck = assignment.shuffleAgeDeck(
                     3,
                     cardDatabase.buildDeckForAge(
                             3,
@@ -253,7 +305,6 @@ public class Peer {
                     ? " | Starting Resource=" + localWonderBoard.getStartingResource()
                     : ""));
 
-            // RFC Section 7.7: Deal seven cards to this peer's seat.
             currentHand = new ArrayList<>(
                     assignment.dealHandForLocalSeat(age1Deck, 7)
             );
@@ -271,7 +322,6 @@ public class Peer {
                 "[PHASE] Ready for Age I Draft Turn 1 (Section 7.8)!"
         );
     }
-
 
     private void handleTransportMessage(ReceivedMessage received) {
         Message msg = received.getMessage();
@@ -309,33 +359,28 @@ public class Peer {
                 }
             }
             case CARD_COMMIT -> handleCardCommit(msg, senderKey);
-            case DISCONNECT -> {
-                if (session != null && !session.isDisconnected()) {
-                    session.markDisconnected();
-                    System.out.println("[DISCONNECT] Peer " + senderKey + " disconnected.");
-                    checkHelloBarrierAndStartCeremony();
-                    if (randomnessCeremony != null) {
-                        randomnessCeremony.onPeerDisconnected(session.getManifestPeerId());
-                    }
-                }
-            }
             case RESOURCE_BUY -> handleResourceBuy(msg, senderKey);
             case RESOURCE_OFFER -> handleResourceOffer(msg, senderKey);
-            case RESOURCE_QUERY -> {
-                if (localManifestPeerId == 2) {
-                    System.out.println(
-                            "[TEST] Ignoring RESOURCE_QUERY from Peer " + senderKey
-                    );
-                } else {
-                    handleResourceQuery(msg, senderKey);
-                }
-            }
+            case RESOURCE_QUERY -> handleResourceQuery(msg, senderKey);
             case CARD_REVEAL -> handleCardReveal(msg, senderKey);
             case ACTION_ANNOUNCE -> handleActionAnnounce(msg, senderKey);
             case HAND_PASS -> handleHandPass(msg, senderKey);
-            case ERROR -> System.err.println("[ERROR from Peer " + senderKey + "] " + msg.getPayload());
-            case DIRECT_MESSAGE -> System.out.println("[DM from Peer " + senderKey + "] " + msg.getPayload());
-            case GROUP_MESSAGE -> System.out.println("[GROUP from Peer " + senderKey + "] " + msg.getPayload());
+            case AGE_END -> handleAgeEnd(msg, senderKey);
+            case ERROR, PING, PONG, DISCONNECT -> {
+                if (disconnectionManager != null) {
+                    disconnectionManager.handleMessage(msg);
+                }
+            }
+            case DIRECT_MESSAGE -> {
+                String line = "[DM from Peer " + senderKey + "] " + msg.getPayload();
+                System.out.println(line);
+                if (chatListener != null) chatListener.accept(line);
+            }
+            case GROUP_MESSAGE -> {
+                String line = "[GROUP from Peer " + senderKey + "] " + msg.getPayload();
+                System.out.println(line);
+                if (chatListener != null) chatListener.accept(line);
+            }
             default -> System.out.println("[UNHANDLED] " + msg.getType() + " from Peer " + senderKey);
         }
     }
@@ -346,8 +391,8 @@ public class Peer {
             return;
         }
         PeerSession session = sessionManager.getSession(targetPeerId);
-        if (session == null) {
-            System.out.println("Peer not found: " + targetPeerId);
+        if (session == null || session.isDisconnected()) {
+            System.out.println("Peer not found or disconnected: " + targetPeerId);
             return;
         }
         try {
@@ -399,76 +444,140 @@ public class Peer {
         }
     }
 
-    private boolean requestResourceFromNeighbor(
-            int sellerPeerId,
-            ResourceType resource,
-            int quantity) {
-
-        if (ringAssignment == null) {
-            System.out.println("[TRADE] Ring assignment is not ready.");
-            return false;
-        }
-
-        if (resource == null || quantity <= 0) {
-            System.out.println("[TRADE] Invalid resource request.");
-            return false;
-        }
-
-        // Only the immediate left and right neighbors may trade.
-        int leftPeerId = ringAssignment.getLeftNeighborPeerId();
-        int rightPeerId = ringAssignment.getRightNeighborPeerId();
-
-        if (sellerPeerId != leftPeerId
-                && sellerPeerId != rightPeerId) {
-
-            System.out.println(
-                    "[TRADE] Peer " + sellerPeerId
-                            + " is not an eligible trading neighbor."
+    private void broadcastError(String code, int offendingSeat, String detail, String incidentId) {
+        String escapedDetail = detail.replace("\\", "\\\\").replace("\"", "\\\"");
+        String payload;
+        if (incidentId != null && !incidentId.isBlank()) {
+            payload = String.format(
+                    Locale.ROOT,
+                    "{\"code\":\"%s\",\"offending_peer\":%d,\"detail\":\"%s\",\"incident_id\":\"%s\"}",
+                    code, offendingSeat, escapedDetail, incidentId
             );
-
-            return false;
+        } else {
+            payload = String.format(
+                    Locale.ROOT,
+                    "{\"code\":\"%s\",\"offending_peer\":%d,\"detail\":\"%s\"}",
+                    code, offendingSeat, escapedDetail
+            );
         }
 
-        String jsonPayload = String.format(
+        System.err.println("[ERROR BROADCAST] " + payload);
+        for (PeerSession session : sessionManager.getAllSessions()) {
+            if (!session.isDisconnected()) {
+                sendToPeer(session.getManifestPeerId(), MessageType.ERROR, payload);
+            }
+        }
+    }
+
+    private void startAgeEndResolution(int age) {
+        if (localAgeEndSent) return;
+        localAgeEndSent = true;
+
+        int myShields = gameManager.computeShields(
+                localManifestPeerId,
+                getWonderBoardForPeer(localManifestPeerId)
+        );
+
+        ageEndShields.put(localManifestPeerId, myShields);
+
+        String payload = String.format(
                 Locale.ROOT,
-                "{\"resource\":\"%s\",\"qty\":%d}",
-                resource.name(),
-                quantity
+                "{\"age\":%d,\"shields\":%d}",
+                age, myShields
         );
 
-        if (pendingResourceRequests.containsKey(sellerPeerId)) {
-            System.out.println(
-                    "[TRADE] Already waiting for an offer from Peer "
-                            + sellerPeerId
-            );
-            return false;
+        for (PeerSession session : sessionManager.getAllSessions()) {
+            if (!session.isDisconnected()) {
+                sendToPeer(session.getManifestPeerId(), MessageType.AGE_END, payload);
+            }
         }
 
-        pendingResourceRequests.put(
-                sellerPeerId,
-                new ResourceRequest(resource, quantity)
+        System.out.println("[AGE_END SENT] Age " + age + " | Shields=" + myShields);
+        tryCompleteAgeEnd(age);
+    }
+
+    private void handleAgeEnd(Message msg, String senderKey) {
+        int senderPeerId = msg.getSenderPeerId();
+        PeerSession session = sessionManager.getSession(senderKey);
+        if (session == null || session.isDisconnected()) return;
+
+        Matcher ageMatcher = Pattern.compile("\"age\"\\s*:\\s*(\\d+)").matcher(msg.getPayload());
+        Matcher shieldsMatcher = Pattern.compile("\"shields\"\\s*:\\s*(\\d+)").matcher(msg.getPayload());
+
+        if (!ageMatcher.find() || !shieldsMatcher.find()) {
+            broadcastError("MALFORMED_MESSAGE", ringAssignment.getSeatForPeer(senderPeerId),
+                    "Malformed AGE_END payload from Peer " + senderPeerId, null);
+            return;
+        }
+
+        int age = Integer.parseInt(ageMatcher.group(1));
+        int reportedShields = Integer.parseInt(shieldsMatcher.group(1));
+
+        if (age != currentAge) {
+            broadcastError("OUT_OF_PHASE", ringAssignment.getSeatForPeer(senderPeerId),
+                    "AGE_END for Age " + age + " received during Age " + currentAge, null);
+            return;
+        }
+
+        int expectedShields = gameManager.computeShields(
+                senderPeerId,
+                getWonderBoardForPeer(senderPeerId)
         );
 
-        boolean sent = sendToPeer(
-                sellerPeerId,
-                MessageType.RESOURCE_QUERY,
-                jsonPayload
-        );
-
-
-        if (!sent) {
-            pendingResourceRequests.remove(sellerPeerId);
+        if (reportedShields != expectedShields) {
+            System.err.println("[AGE_MISMATCH] Peer " + senderPeerId
+                    + " reported " + reportedShields + " shields, expected " + expectedShields);
+            broadcastError("AGE_MISMATCH", ringAssignment.getSeatForPeer(senderPeerId),
+                    "Shield mismatch: reported " + reportedShields + ", expected " + expectedShields, null);
+            return;
         }
 
-        if (sent) {
-            System.out.println(
-                    "[TRADE QUERY] Requested "
-                            + quantity + " " + resource
-                            + " from Peer " + sellerPeerId
-            );
+        ageEndShields.put(senderPeerId, reportedShields);
+        System.out.println("[AGE_END VERIFIED] Peer " + senderPeerId + " | Age " + age + " | Shields=" + reportedShields);
+        tryCompleteAgeEnd(age);
+    }
+
+    private void tryCompleteAgeEnd(int age) {
+        if (!localAgeEndSent) return;
+
+        List<Integer> liveRing = new ArrayList<>();
+        for (int peerId : ringAssignment.getRingOrder()) {
+            if (peerId == localManifestPeerId) {
+                liveRing.add(peerId);
+            } else {
+                PeerSession s = sessionManager.getSession(String.valueOf(peerId));
+                if (s != null && !s.isDisconnected()) {
+                    liveRing.add(peerId);
+                }
+            }
         }
 
-        return sent;
+        if (!ageEndShields.keySet().containsAll(liveRing)) {
+            return;
+        }
+
+        Map<Integer, WonderBoard> boards = new HashMap<>();
+        for (int peerId : liveRing) {
+            boards.put(peerId, getWonderBoardForPeer(peerId));
+        }
+
+        gameManager.resolveMilitaryForAge(age, liveRing, boards);
+
+        ageEndShields.clear();
+        localAgeEndSent = false;
+
+        if (age < 3) {
+            int nextAge = age + 1;
+            currentAge = nextAge;
+            List<String> nextDeck = (nextAge == 2) ? age2Deck : age3Deck;
+            currentHand = new ArrayList<>(ringAssignment.dealHandForLocalSeat(nextDeck, 7));
+
+            draftManager.beginTurn(nextAge, 1, new HashSet<>(liveRing));
+            System.out.println("[AGE " + nextAge + " STARTED] Dealt " + currentHand.size()
+                    + " cards to Seat " + ringAssignment.getLocalSeat() + ". Ready for Turn 1!");
+        } else {
+            System.out.println("[PHASE] Age III Military Resolution complete! Ready for End-of-Game Scoring (Section 7.11).");
+        }
     }
 
     private void handleResourceQuery(Message msg, String senderKey) {
@@ -482,7 +591,6 @@ public class Peer {
             return;
         }
 
-        // Parse the requested resource and quantity.
         Pattern pattern = Pattern.compile(
                 "\\{\"resource\":\"([A-Z]+)\",\"qty\":(\\d+)\\}"
         );
@@ -510,7 +618,6 @@ public class Peer {
             return;
         }
 
-        // Only immediate neighbors are eligible for trading.
         if (ringAssignment == null) {
             return;
         }
@@ -578,8 +685,6 @@ public class Peer {
         );
     }
 
-
-
     private void handleActionAnnounce(Message msg, String senderKey) {
 
         int senderPeerId = msg.getSenderPeerId();
@@ -593,7 +698,6 @@ public class Peer {
 
         String payload = msg.getPayload();
 
-        // Extract the action type.
         Matcher actionMatcher = Pattern.compile(
                 "\"action\"\\s*:\\s*\"(BUILD|WONDER_STAGE|DISCARD)\""
         ).matcher(payload);
@@ -618,9 +722,6 @@ public class Peer {
 
         boolean validAction = reveal.getAction().equals(action);
 
-        // RFC 7WD-1 Section 7.9:
-        // A committed BUILD may become a DISCARD if resource trading
-        // cannot provide the required resources within the allowed time.
         boolean validBuildFallback =
                 "BUILD".equals(reveal.getAction())
                         && "DISCARD".equals(action);
@@ -639,7 +740,6 @@ public class Peer {
             return;
         }
 
-        // Extract the age and turn.
         Matcher ageMatcher = Pattern.compile(
                 "\"age\"\\s*:\\s*(\\d+)"
         ).matcher(payload);
@@ -683,9 +783,6 @@ public class Peer {
             return;
         }
 
-        // =========================================================
-        // BUILD
-        // =========================================================
         if ("BUILD".equals(action)) {
 
             Matcher cardMatcher = Pattern.compile(
@@ -726,7 +823,6 @@ public class Peer {
                 return;
             }
 
-            // Read the announced coin payment.
             Matcher coinsMatcher = Pattern.compile(
                     "\"coins\"\\s*:\\s*(\\d+)"
             ).matcher(payload);
@@ -740,7 +836,6 @@ public class Peer {
 
             int announcedCoins = Integer.parseInt(coinsMatcher.group(1));
 
-            // Determine the expected card payment.
             PlayerState buyerState =
                     gameManager.getOrCreatePlayerState(senderPeerId);
 
@@ -757,7 +852,6 @@ public class Peer {
                 return;
             }
 
-            // Read resources_bought.
             Matcher resourcesMatcher = Pattern.compile(
                     "\"resources_bought\"\\s*:\\s*\\[(.*?)\\]"
             ).matcher(payload);
@@ -785,7 +879,6 @@ public class Peer {
                 return;
             }
 
-            // Parse the purchased resources.
             Map<ResourceType, Integer> purchasedResources =
                     new EnumMap<>(ResourceType.class);
 
@@ -850,7 +943,6 @@ public class Peer {
                 );
             }
 
-            // Ensure every settlement corresponds to a parsed purchase.
             if (settlements.size() != parsedPurchases) {
                 System.out.println(
                         "[ACTION] Trade settlement count does not match purchases."
@@ -858,8 +950,6 @@ public class Peer {
                 return;
             }
 
-            // Ensure the purchased resources cover the card's missing
-            // production requirements.
             Map<ResourceType, Integer> missingResources =
                     gameManager.getMissingResourcesForBuild(
                             senderPeerId,
@@ -886,15 +976,12 @@ public class Peer {
                 }
             }
 
-            // Calculate the total trade cost.
             int totalTradeCost = 0;
 
             for (TradeSettlement settlement : settlements) {
                 totalTradeCost += settlement.coins;
             }
 
-            // The buyer and seller already updated their local balances
-            // when they processed RESOURCE_BUY. Other peers have not.
             boolean localPeerParticipatedInTrade = false;
 
             for (TradeSettlement settlement : settlements) {
@@ -907,8 +994,6 @@ public class Peer {
                 }
             }
 
-            // Validate the buyer's total available coins before applying
-            // the BUILD or any third-party trade settlements.
             int requiredCoins = announcedCoins;
 
             if (!localPeerParticipatedInTrade) {
@@ -922,7 +1007,6 @@ public class Peer {
                 return;
             }
 
-            // Apply the BUILD only after all the above validations.
             boolean success = gameManager.applyBuild(
                     senderPeerId,
                     cardId,
@@ -939,8 +1023,6 @@ public class Peer {
                 return;
             }
 
-            // Apply trade settlements on peers that did not participate
-            // in the individual transaction.
             for (TradeSettlement settlement : settlements) {
 
                 if (localManifestPeerId == settlement.buyerPeerId
@@ -980,9 +1062,6 @@ public class Peer {
 
             trySendHandPass();
 
-            // =========================================================
-            // WONDER STAGE
-            // =========================================================
         } else if ("WONDER_STAGE".equals(action)) {
 
             Matcher stageMatcher = Pattern.compile(
@@ -1026,9 +1105,6 @@ public class Peer {
 
             trySendHandPass();
 
-            // =========================================================
-            // DISCARD
-            // =========================================================
         } else if ("DISCARD".equals(action)) {
 
             boolean success =
@@ -1054,7 +1130,6 @@ public class Peer {
         }
     }
 
-
     private void handleHandPass(Message msg, String senderKey) {
 
         int senderPeerId = msg.getSenderPeerId();
@@ -1074,7 +1149,6 @@ public class Peer {
         int age = draftManager.getCurrentAge();
         int turn = draftManager.getCurrentTurn();
 
-        // Determine which neighbor should send us a hand.
         int expectedSender;
 
         if (age == 1 || age == 3) {
@@ -1156,7 +1230,6 @@ public class Peer {
         tryCompleteHandPass();
     }
 
-
     public void sendGroupMessage(String text) {
         if (transport == null) {
             System.out.println("Chat is only available after the Lobby closes (RFC Section 7.12).");
@@ -1164,6 +1237,7 @@ public class Peer {
         }
         String json = "{\"text\":\"" + text.replace("\"", "\\\"") + "\"}";
         for (PeerSession session : sessionManager.getAllSessions()) {
+            if (session.isDisconnected()) continue;
             try {
                 transport.sendReliableMessage(MessageType.GROUP_MESSAGE, json, session.getAddress(), session.getPort());
             } catch (Exception e) {
@@ -1180,11 +1254,12 @@ public class Peer {
     }
 
     public void stop() {
+        tradeTimeoutExecutor.shutdownNow();
+        if (disconnectionManager != null) disconnectionManager.stop();
         if (randomnessCeremony != null) randomnessCeremony.shutdown();
         if (transport != null) transport.stop();
         lobbyService.stop();
     }
-
 
     public static void main(String[] args) throws Exception {
 
@@ -1374,6 +1449,39 @@ public class Peer {
                 peer.sendGroupMessage(line.substring(7));
             }
 
+            else if (line.startsWith("/timeout ")) {
+
+                String[] parts = line.split("\\s+", 3);
+
+                if (parts.length < 2) {
+                    System.out.println("Usage: /timeout <manifestPeerId> [reason]");
+                } else {
+                    try {
+                        int targetId = Integer.parseInt(parts[1]);
+                        String reason = (parts.length == 3) ? parts[2] : "Manual timeout check";
+                        peer.reportPeerTimeout(targetId, reason);
+                    } catch (NumberFormatException e) {
+                        System.out.println("Peer ID must be a number.");
+                    }
+                }
+            }
+
+            else if (line.startsWith("/error ")) {
+
+                String[] parts = line.split("\\s+", 4);
+
+                if (parts.length < 4) {
+                    System.out.println("Usage: /error <manifestPeerId> <ERROR_CODE> <detail>");
+                } else {
+                    try {
+                        int targetId = Integer.parseInt(parts[1]);
+                        peer.sendProtocolError(targetId, parts[2], parts[3]);
+                    } catch (NumberFormatException e) {
+                        System.out.println("Peer ID must be a number.");
+                    }
+                }
+            }
+
             else if (!line.isEmpty()) {
 
                 System.out.println(
@@ -1381,8 +1489,8 @@ public class Peer {
                 );
                 System.out.println(
                         "Available commands: /roster, /gamestate, /start, "
-                                + "/sessions, /ring, /hand, /send, "
-                                + "/group, /verbose on, /verbose off, /quit"
+                                + "/sessions, /ring, /hand, /draft start, /choose, "
+                                + "/send, /group, /timeout, /error, /verbose on, /verbose off, /quit"
                 );
             }
         }
@@ -1390,7 +1498,6 @@ public class Peer {
         peer.stop();
         sc.close();
     }
-
 
     private void broadcastCardCommit() {
 
@@ -1418,7 +1525,6 @@ public class Peer {
                 selection.getCommitment()
         );
 
-        // Record this peer's own commitment locally.
         boolean recorded = draftManager.recordCommit(
                 localManifestPeerId,
                 selection.getCommitment()
@@ -1429,7 +1535,6 @@ public class Peer {
             return;
         }
 
-        // Reliably send the commitment to every connected peer.
         for (PeerSession session : sessionManager.getAllSessions()) {
 
             if (session.isDisconnected()) {
@@ -1471,7 +1576,6 @@ public class Peer {
         );
     }
 
-
     private void handleCardCommit(Message msg, String senderKey) {
 
         PeerSession session = sessionManager.getSession(senderKey);
@@ -1504,7 +1608,6 @@ public class Peer {
         int turn = Integer.parseInt(matcher.group(2));
         String commitment = matcher.group(3);
 
-        // Check whether this commitment arrived ahead of our local turn.
         if (age == draftManager.getCurrentAge()
                 && turn == draftManager.getCurrentTurn() + 1
                 && draftManager.getPhase() == DraftManager.Phase.RESOLVED) {
@@ -1522,7 +1625,6 @@ public class Peer {
             return;
         }
 
-// Reject messages belonging to an incorrect turn.
         if (age != draftManager.getCurrentAge()
                 || turn != draftManager.getCurrentTurn()) {
 
@@ -1566,7 +1668,6 @@ public class Peer {
         }
     }
 
-
     private void startFirstDraftTurn() {
 
         if (ringAssignment == null || currentAge != 1) {
@@ -1576,10 +1677,8 @@ public class Peer {
 
         Set<Integer> activePeerIds = new HashSet<>();
 
-        // Include this peer.
         activePeerIds.add(localManifestPeerId);
 
-        // Include all connected remote peers.
         for (PeerSession session : sessionManager.getAllSessions()) {
             if (!session.isDisconnected()) {
                 activePeerIds.add(session.getManifestPeerId());
@@ -1593,7 +1692,6 @@ public class Peer {
                         + activePeerIds.size()
         );
     }
-
 
     private void chooseAndCommit(int cardNumber, String action) {
 
@@ -1609,7 +1707,6 @@ public class Peer {
 
         String cardId = currentHand.get(cardNumber - 1);
 
-        // Validate BUILD affordability before committing.
         if ("BUILD".equalsIgnoreCase(action)) {
 
             Card card = cardDatabase.getCard(cardId, currentAge);
@@ -1627,7 +1724,6 @@ public class Peer {
             WonderBoard board =
                     getWonderBoardForPeer(localManifestPeerId);
 
-            // Chained cards require no resources or coins.
             boolean isFree = card.canChainFrom(
                     playerState.getBuiltCards()
             );
@@ -1728,7 +1824,6 @@ public class Peer {
             }
         }
 
-        // Validate Wonder Stage affordability before committing.
         if ("WONDER_STAGE".equalsIgnoreCase(action)) {
 
             WonderBoard board = getWonderBoardForPeer(localManifestPeerId);
@@ -1816,8 +1911,7 @@ public class Peer {
                     selection.getNonce()
             );
         }
-        // Record this peer's own reveal locally.
-// The peer will not receive its own UDP broadcast.
+
         boolean localRevealRecorded = draftManager.recordReveal(
                 localManifestPeerId,
                 new DraftManager.CardReveal(
@@ -1835,7 +1929,6 @@ public class Peer {
         }
 
         System.out.println("[REVEAL] Local reveal recorded.");
-
 
         for (PeerSession session : sessionManager.getAllSessions()) {
 
@@ -1867,7 +1960,6 @@ public class Peer {
 
         System.out.println("[CARD_REVEAL] Your selection has been revealed.");
     }
-
 
     private void handleCardReveal(Message msg, String senderKey) {
 
@@ -1921,7 +2013,6 @@ public class Peer {
             return;
         }
 
-        // BUILD reveals disclose card_id, so the commitment can be verified.
         if ("BUILD".equals(action)) {
 
             String calculatedCommitment =
@@ -1941,7 +2032,6 @@ public class Peer {
             );
 
         } else {
-            // The RFC intentionally hides card_id for these actions.
             System.out.println(
                     "[REVEAL RECEIVED] Peer " + senderKey
                             + " | " + action
@@ -1964,46 +2054,54 @@ public class Peer {
         }
 
         if (draftManager.allRevealsReceived()) {
+            resolveLocalRevealAndAnnounce();
+        }
+    }
 
-            System.out.println(
-                    "[DRAFT] All player reveals have been received."
-            );
+    private void resolveLocalRevealAndAnnounce() {
+        if (draftManager.getPhase() != DraftManager.Phase.REVEAL
+                || !draftManager.allRevealsReceived()) {
+            return;
+        }
 
-            draftManager.markResolved();
+        System.out.println(
+                "[DRAFT] All player reveals have been received."
+        );
 
-            System.out.println(
-                    "[DRAFT] Age "
-                            + draftManager.getCurrentAge()
-                            + ", Turn "
-                            + draftManager.getCurrentTurn()
-                            + " — REVEAL phase complete."
-            );
+        draftManager.markResolved();
 
-            DraftManager.LocalSelection selection =
-                    draftManager.getLocalSelection();
+        System.out.println(
+                "[DRAFT] Age "
+                        + draftManager.getCurrentAge()
+                        + ", Turn "
+                        + draftManager.getCurrentTurn()
+                        + " — REVEAL phase complete."
+        );
 
-            if (selection != null) {
+        DraftManager.LocalSelection selection =
+                draftManager.getLocalSelection();
 
-                switch (selection.getAction()) {
+        if (selection != null) {
 
-                    case "BUILD":
-                        announceLocalBuild();
-                        break;
+            switch (selection.getAction()) {
 
-                    case "WONDER_STAGE":
-                        announceLocalWonderStage();
-                        break;
+                case "BUILD":
+                    announceLocalBuild();
+                    break;
 
-                    case "DISCARD":
-                        announceLocalDiscard();
-                        break;
+                case "WONDER_STAGE":
+                    announceLocalWonderStage();
+                    break;
 
-                    default:
-                        System.out.println(
-                                "[DRAFT] Unknown local action."
-                        );
-                        break;
-                }
+                case "DISCARD":
+                    announceLocalDiscard();
+                    break;
+
+                default:
+                    System.out.println(
+                            "[DRAFT] Unknown local action."
+                    );
+                    break;
             }
         }
     }
@@ -2080,7 +2178,6 @@ public class Peer {
         );
     }
 
-
     private void announceLocalDiscard() {
 
         if (!validateLocalSelection()) {
@@ -2097,7 +2194,6 @@ public class Peer {
         int age = draftManager.getCurrentAge();
         int turn = draftManager.getCurrentTurn();
 
-        // Apply the discard reward to the local player.
         boolean success = gameManager.applyDiscard(localManifestPeerId);
 
         if (!success) {
@@ -2109,14 +2205,12 @@ public class Peer {
 
         removeSelectedCardFromHand();
 
-        // Construct the RFC ACTION_ANNOUNCE payload.
         String payload =
                 "{\"action\":\"DISCARD\","
                         + "\"age\":" + age + ","
                         + "\"turn\":" + turn
                         + "}";
 
-        // Announce the action to the other peers.
         broadcastActionAnnounce(payload);
 
         System.out.println(
@@ -2131,7 +2225,6 @@ public class Peer {
 
         trySendHandPass();
     }
-
 
     private void announceLocalWonderStage() {
 
@@ -2193,11 +2286,8 @@ public class Peer {
                 localManifestPeerId + "-" + age + "-" + turn
         );
 
-        removeSelectedCardFromHand();
-
         trySendHandPass();
     }
-
 
     private void announceLocalBuild() {
 
@@ -2226,7 +2316,6 @@ public class Peer {
             System.out.println("[DRAFT] Card not found.");
             return;
         }
-
 
         Map<ResourceType, Integer> missingResources =
                 gameManager.getMissingResourcesForBuild(
@@ -2275,7 +2364,6 @@ public class Peer {
             }
         }
 
-
         boolean isFree = card.canChainFrom(localState.getBuiltCards());
 
         int coinsPaid = isFree ? 0 : card.getCoinCost();
@@ -2296,7 +2384,6 @@ public class Peer {
         }
 
         removeSelectedCardFromHand();
-
 
         StringBuilder resourcesJson = new StringBuilder();
 
@@ -2336,7 +2423,6 @@ public class Peer {
                         + "}"
                         + "}";
 
-
         broadcastActionAnnounce(payload);
 
         System.out.println(
@@ -2355,31 +2441,8 @@ public class Peer {
         currentBuildPurchases.clear();
     }
 
-
     private PlayerState getPlayerState(int peerId) {
         return gameManager.getOrCreatePlayerState(peerId);
-    }
-
-    private PlayerState getLeftNeighborState() {
-
-        if (ringAssignment == null) {
-            return null;
-        }
-
-        int leftPeerId = ringAssignment.getLeftNeighborPeerId();
-
-        return getPlayerState(leftPeerId);
-    }
-
-    private PlayerState getRightNeighborState() {
-
-        if (ringAssignment == null) {
-            return null;
-        }
-
-        int rightPeerId = ringAssignment.getRightNeighborPeerId();
-
-        return getPlayerState(rightPeerId);
     }
 
     private int getHandPassTargetPeerId() {
@@ -2517,7 +2580,6 @@ public class Peer {
         }
     }
 
-
     private void handleResourceOffer(Message msg, String senderKey) {
 
         int sellerPeerId = msg.getSenderPeerId();
@@ -2541,6 +2603,11 @@ public class Peer {
             return;
         }
 
+        // Cancel the timeout timer immediately upon receiving a valid reply.
+        if (request.timeoutTask != null) {
+            request.timeoutTask.cancel(false);
+        }
+
         Pattern pattern = Pattern.compile(
                 "\\{\"resource\":\"([A-Z]+)\",\"qty_available\":(\\d+),\"price_per_unit\":(\\d+)\\}"
         );
@@ -2553,7 +2620,6 @@ public class Peer {
             );
             return;
         }
-
 
         ResourceType offeredResource;
 
@@ -2572,7 +2638,6 @@ public class Peer {
         int basePrice =
                 Integer.parseInt(matcher.group(3));
 
-        // Verify that the offered resource matches the request.
         if (offeredResource != request.resource) {
             System.out.println(
                     "[TRADE] Offer rejected: wrong resource."
@@ -2580,7 +2645,6 @@ public class Peer {
             return;
         }
 
-        // The seller cannot offer more than requested.
         if (offeredQuantity > request.quantity) {
             System.out.println(
                     "[TRADE] Offer rejected: excessive quantity."
@@ -2595,8 +2659,6 @@ public class Peer {
             return;
         }
 
-
-        // Handle an offer with no available resources.
         if (offeredQuantity <= 0) {
 
             System.out.println(
@@ -2608,24 +2670,17 @@ public class Peer {
 
             if (pendingBuild != null) {
                 pendingBuild.waitingForSellers.remove(sellerPeerId);
-
-                // Try the other neighbor for the missing resource.
                 requestResourcesForPendingBuild();
             }
 
             return;
         }
 
-        // Verify the seller quoted the correct price based on
-        // the buyer's applicable trading discounts.
-        int expectedPrice = getPriceForBuyer(
+        int expectedPrice = getTradingPriceBetween(
                 localManifestPeerId,
+                sellerPeerId,
                 offeredResource
         );
-
-        if (request.timeoutTask != null) {
-            request.timeoutTask.cancel(false);
-        }
 
         if (basePrice != expectedPrice) {
             System.out.println(
@@ -2664,7 +2719,6 @@ public class Peer {
         System.out.println("Price per unit: " + pricePerUnit);
         System.out.println("Total cost: " + totalCost);
 
-        // Save the offer before completing the purchase.
         ResourceOfferData offer = new ResourceOfferData(
                 offeredResource,
                 offeredQuantity,
@@ -2673,7 +2727,6 @@ public class Peer {
 
         pendingResourceOffers.put(sellerPeerId, offer);
 
-        // Prepare the RESOURCE_BUY message.
         String purchasePayload = String.format(
                 Locale.ROOT,
                 "{\"resource\":\"%s\",\"qty\":%d,\"coins\":%d}",
@@ -2682,7 +2735,6 @@ public class Peer {
                 totalCost
         );
 
-        // Deduct the buyer's local coin balance.
         if (!buyerState.spendCoins(totalCost)) {
             System.out.println(
                     "[TRADE] Could not deduct purchase payment."
@@ -2692,13 +2744,11 @@ public class Peer {
             return;
         }
 
-        // Update the buyer's local copy of the seller's balance.
         PlayerState sellerState =
                 getPlayerState(sellerPeerId);
 
         sellerState.addCoins(totalCost);
 
-        // Send the purchase to the seller.
         boolean sent = sendToPeer(
                 sellerPeerId,
                 MessageType.RESOURCE_BUY,
@@ -2707,7 +2757,6 @@ public class Peer {
 
         if (!sent) {
 
-            // Roll back both local balance changes if sending fails.
             buyerState.addCoins(totalCost);
             sellerState.spendCoins(totalCost);
 
@@ -2720,7 +2769,6 @@ public class Peer {
             return;
         }
 
-        // Update the pending build's missing resources.
         if (pendingBuild != null) {
 
             int remaining =
@@ -2764,7 +2812,6 @@ public class Peer {
 
         pendingResourceRequests.remove(sellerPeerId);
 
-        // Continue the build if all missing resources are covered.
         if (pendingBuild != null) {
 
             if (pendingBuild.missingResources.isEmpty()) {
@@ -2797,9 +2844,6 @@ public class Peer {
                         + " for " + totalCost + " coins."
         );
     }
-
-
-
 
     private void handleResourceBuy(Message msg, String senderKey) {
 
@@ -2851,7 +2895,6 @@ public class Peer {
         int quantity = Integer.parseInt(matcher.group(2));
         int coins = Integer.parseInt(matcher.group(3));
 
-        // The purchase must exactly match the outstanding offer.
         if (resource != offer.resource
                 || quantity <= 0
                 || quantity != offer.quantity) {
@@ -2882,7 +2925,6 @@ public class Peer {
             return;
         }
 
-        // Calculate the correct price using the buyer's discounts.
         int expectedPrice = getPriceForBuyer(
                 buyerPeerId,
                 resource
@@ -2899,7 +2941,6 @@ public class Peer {
             return;
         }
 
-        // Verify that the buyer can afford the purchase.
         if (buyerState.getCoins() < coins) {
             System.out.println(
                     "[TRADE] Buyer cannot afford the purchase."
@@ -2907,7 +2948,6 @@ public class Peer {
             return;
         }
 
-        // Transfer the coins in this peer's local game state.
         if (!buyerState.spendCoins(coins)) {
             System.out.println(
                     "[TRADE] Coin transfer failed."
@@ -2917,7 +2957,6 @@ public class Peer {
 
         sellerState.addCoins(coins);
 
-        // Remove the completed offer so it cannot be reused.
         outgoingResourceOffers.remove(buyerPeerId);
 
         System.out.println(
@@ -2927,11 +2966,8 @@ public class Peer {
         );
     }
 
-
-
     private void broadcastActionAnnounce(String jsonPayload) {
 
-        // Send the action to every connected peer.
         for (PeerSession session : sessionManager.getAllSessions()) {
 
             if (session.isDisconnected()) {
@@ -2956,7 +2992,6 @@ public class Peer {
         }
     }
 
-
     private void requestResourcesForPendingBuild() {
 
         if (pendingBuild == null || ringAssignment == null) {
@@ -2977,7 +3012,6 @@ public class Peer {
             return;
         }
 
-        // Determine the two immediate neighbors.
         int leftNeighborId = ring.get(
                 (seat - 1 + ring.size()) % ring.size()
         );
@@ -2986,15 +3020,19 @@ public class Peer {
                 (seat + 1) % ring.size()
         );
 
-        // Find the next neighbor that has not already been contacted.
+        PeerSession leftSession = sessionManager.getSession(String.valueOf(leftNeighborId));
+        PeerSession rightSession = sessionManager.getSession(String.valueOf(rightNeighborId));
+
         int targetPeerId = -1;
 
-        if (!pendingBuild.attemptedSellers.contains(leftNeighborId)
+        if (leftSession != null && !leftSession.isDisconnected()
+                && !pendingBuild.attemptedSellers.contains(leftNeighborId)
                 && !pendingResourceRequests.containsKey(leftNeighborId)) {
 
             targetPeerId = leftNeighborId;
 
-        } else if (!pendingBuild.attemptedSellers.contains(rightNeighborId)
+        } else if (rightSession != null && !rightSession.isDisconnected()
+                && !pendingBuild.attemptedSellers.contains(rightNeighborId)
                 && !pendingResourceRequests.containsKey(rightNeighborId)) {
 
             targetPeerId = rightNeighborId;
@@ -3014,7 +3052,6 @@ public class Peer {
             return;
         }
 
-        // Select the first resource still missing.
         Map.Entry<ResourceType, Integer> missing =
                 pendingBuild.missingResources.entrySet()
                         .iterator()
@@ -3030,7 +3067,6 @@ public class Peer {
                 quantity
         );
 
-        // Record the request before sending.
         pendingResourceRequests.put(
                 targetPeerId,
                 new ResourceRequest(resource, quantity)
@@ -3054,7 +3090,6 @@ public class Peer {
                     "[TRADE] Could not contact Peer " + targetPeerId
             );
 
-            // Try the other neighbor.
             requestResourcesForPendingBuild();
             return;
         }
@@ -3066,7 +3101,6 @@ public class Peer {
                         + " from Peer " + targetPeerId
         );
     }
-
 
     private void sendHandPass() {
 
@@ -3082,7 +3116,6 @@ public class Peer {
 
         int targetPeerId = getHandPassTargetPeerId();
 
-        // Turn 6: the remaining card is silently discarded.
         List<String> cardsToPass;
 
         if (draftManager.getCurrentTurn() == 6) {
@@ -3171,7 +3204,6 @@ public class Peer {
         int age = draftManager.getCurrentAge();
         int turn = draftManager.getCurrentTurn();
 
-        // We receive from the neighbor opposite our passing direction.
         int expectedSender;
 
         if (age == 1 || age == 3) {
@@ -3191,27 +3223,25 @@ public class Peer {
         );
 
         if (turn == 6) {
-            // The final remaining card is silently discarded.
             currentHand = new ArrayList<>();
-            System.out.println("[AGE COMPLETE] Age " + age + " draft finished.");
+            receivedHandPasses.clear();
+            incomingHand = new ArrayList<>();
+            localHandPassSent = false;
+            System.out.println("[AGE COMPLETE] Age " + age + " draft finished. Starting Military Resolution (Section 7.10)...");
+            startAgeEndResolution(age);
             return;
         }
 
-        // Replace the old hand with the received hand.
         currentHand = new ArrayList<>(incomingHand);
 
-        // Preserve the active players for the next turn.
         Set<Integer> activePeers = draftManager.getActivePeers();
 
-        // Reset hand-pass tracking.
         receivedHandPasses.clear();
         incomingHand = new ArrayList<>();
         localHandPassSent = false;
 
-        // Start the next draft turn.
         draftManager.beginTurn(age, turn + 1, activePeers);
 
-        // Process commitments that arrived before this peer was ready.
         if (!deferredCardCommits.isEmpty()) {
 
             Map<Integer, Message> readyCommits =
@@ -3244,21 +3274,6 @@ public class Peer {
         );
     }
 
-    private void applyLocalBuild(String cardId) {
-        boolean success = gameManager.applyBuild(
-                localManifestPeerId,
-                cardId,
-                currentAge,
-                getWonderBoardForPeer(localManifestPeerId)
-        );
-
-        if (!success) {
-            System.out.println(
-                    "[GAME] Failed to apply your BUILD action."
-            );
-        }
-    }
-
     private void displayGameState() {
 
         System.out.println("\n========== GAME STATE ==========");
@@ -3272,6 +3287,10 @@ public class Peer {
 
             System.out.println(
                     "Coins: " + player.getCoins()
+            );
+
+            System.out.println(
+                    "Military Score: " + player.getMilitaryScore()
             );
 
             System.out.println(
@@ -3366,7 +3385,6 @@ public class Peer {
         );
     }
 
-
     private List<TradeSettlement> validateTradeSettlements(
             String resourcesJson,
             int buyerPeerId) {
@@ -3454,7 +3472,6 @@ public class Peer {
         return settlements;
     }
 
-
     private void announceBuildFallbackDiscard() {
 
         if (!validateLocalSelection()) {
@@ -3464,7 +3481,6 @@ public class Peer {
         DraftManager.LocalSelection selection =
                 draftManager.getLocalSelection();
 
-        // This fallback is only valid for a committed BUILD.
         if (!"BUILD".equals(selection.getAction())) {
             return;
         }
@@ -3475,7 +3491,6 @@ public class Peer {
         String cardId = selection.getCardId();
         String nonce = selection.getNonce();
 
-        // Award the normal 3-coin discard reward.
         boolean success = gameManager.applyDiscard(localManifestPeerId);
 
         if (!success) {
@@ -3485,10 +3500,8 @@ public class Peer {
             return;
         }
 
-        // Remove the originally committed card from the hand.
         removeSelectedCardFromHand();
 
-        // Include the original card and nonce for optional verification.
         String escapedCardId = cardId
                 .replace("\\", "\\\\")
                 .replace("\"", "\\\"");
@@ -3517,7 +3530,6 @@ public class Peer {
                 localManifestPeerId + "-" + age + "-" + turn
         );
 
-        // Clear the unfinished build.
         pendingBuild = null;
         pendingResourceRequests.clear();
         pendingResourceOffers.clear();
@@ -3535,15 +3547,12 @@ public class Peer {
             return;
         }
 
-        // Cancel any previous timer for this request.
         if (request.timeoutTask != null) {
             request.timeoutTask.cancel(false);
         }
 
         request.timeoutTask = tradeTimeoutExecutor.schedule(() -> {
 
-            // Atomically claim this request for timeout handling.
-            // If another thread already removed it, stop.
             if (pendingResourceRequests.get(targetPeerId) != request) {
                 return;
             }
@@ -3576,8 +3585,6 @@ public class Peer {
                 }
             }
 
-            // The neighbor did not respond after the retry.
-            // Remove only this specific request.
             if (!pendingResourceRequests.remove(targetPeerId, request)) {
                 return;
             }
@@ -3590,8 +3597,71 @@ public class Peer {
                             + " did not respond after retry."
             );
 
+            // RFC Section 7.9: Broadcast TIMEOUT incident with fresh incident_id
+            String incidentId = generateRandomHex(8);
+            int offendingSeat = ringAssignment.getSeatForPeer(targetPeerId);
+            broadcastError(
+                    "TIMEOUT",
+                    offendingSeat,
+                    "Neighbor Peer " + targetPeerId + " did not respond to RESOURCE_QUERY after retry.",
+                    incidentId
+            );
+
             requestResourcesForPendingBuild();
 
         }, 5, TimeUnit.SECONDS);
+    }
+
+    // === Public API for PeerGUI ===
+    public String getDisplayName() { return displayName; }
+    public int getGamePort() { return gamePort; }
+    public int getLobbyPort() { return lobbyPort; }
+    public int getLocalManifestPeerId() { return localManifestPeerId; }
+    public boolean isVerbose() { return verbose; }
+    public int getCurrentAge() { return currentAge; }
+    public List<String> getCurrentHand() { return new ArrayList<>(currentHand); }
+    public WonderBoard getLocalWonderBoard() { return localWonderBoard; }
+    public LobbyManager getLobbyManager() { return lobbyManager; }
+    public SessionManager getSessionManager() { return sessionManager; }
+    public RingAssignment getRingAssignment() { return ringAssignment; }
+    public DraftManager getDraftManager() { return draftManager; }
+    public GameManager getGameManager() { return gameManager; }
+    public void setChatListener(Consumer<String> listener) { this.chatListener = listener; }
+
+    public void broadcastLobbyStartVote() {
+        lobbyService.broadcastStartVote();
+    }
+
+    public void guiStartDraftTurn() {
+        startFirstDraftTurn();
+    }
+
+    public void guiChooseAndCommit(int cardNumber, String action) {
+        chooseAndCommit(cardNumber, action);
+    }
+
+    public void reportPeerTimeout(int targetPeerId, String reason) {
+        if (disconnectionManager == null) {
+            System.out.println("[DISCONNECT] Session has not started yet.");
+            return;
+        }
+        disconnectionManager.reportTimeout(targetPeerId, reason);
+    }
+
+    public void sendProtocolError(int targetPeerId, String errorCode, String detail) {
+        if (disconnectionManager == null) {
+            System.out.println("[ERROR] Session has not started yet.");
+            return;
+        }
+        disconnectionManager.sendError(errorCode, targetPeerId, detail, null);
+    }
+
+    public String describeCard(String cardId) {
+        if (currentAge == 0) return cardId;
+        Card c = cardDatabase.getCard(cardId, currentAge);
+        if (c == null) return cardId;
+        return c.getName() + "  |  Coins: " + c.getCoinCost()
+                + "  |  Cost: " + c.getResourceCost()
+                + "  |  Effect: " + c.getEffectText();
     }
 }
