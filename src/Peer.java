@@ -1,4 +1,3 @@
-
 import ceremony.RandomnessCeremony;
 import ceremony.RingAssignment;
 
@@ -16,6 +15,8 @@ import network.ReliableUDPTransport;
 
 import protocol.Message;
 import protocol.MessageType;
+
+import scoring.ScoringManager;
 
 import session.PeerSession;
 import session.SessionManager;
@@ -56,6 +57,7 @@ public class Peer {
     private DatagramSocket gameSocket;
     private ReliableUDPTransport transport;
     private DisconnectionManager disconnectionManager;
+    private ScoringManager scoringManager;
     private Consumer<String> chatListener;
     private RandomnessCeremony randomnessCeremony;
     private RingAssignment ringAssignment;
@@ -137,7 +139,7 @@ public class Peer {
     public void start() throws Exception {
         System.out.println("=== 7WD PEER (" + displayName + ") | Port: " + gamePort + " | Verbose: " + verbose + " ===");
         lobbyService.start();
-        System.out.println("Commands: /roster | /start | /sessions | /ring | /hand | /draft start | /choose | /gamestate | /send | /group | /timeout | /error | /verbose on|off | /quit");
+        System.out.println("Commands: /roster | /start | /sessions | /ring | /hand | /draft start | /choose | /gamestate | /send | /group | /timeout | /error | /score | /scores | /verbose on|off | /quit");
     }
 
     private void onLobbyClosed(Map<Integer, PeerInfo> manifest) {
@@ -171,6 +173,9 @@ public class Peer {
 
             disconnectionManager = new DisconnectionManager(localManifestPeerId, sessionManager, transport);
             disconnectionManager.setOnPeerDisconnected(this::handleConsensusPeerDisconnected);
+
+            scoringManager = new ScoringManager(localManifestPeerId, gameManager, transport);
+            scoringManager.setSessionManager(sessionManager);
 
             randomnessCeremony = new RandomnessCeremony(
                     localManifestPeerId, sessionManager, transport, useBothWonderSides, cardDatabase
@@ -237,6 +242,9 @@ public class Peer {
         if (localAgeEndSent && currentAge > 0) {
             tryCompleteAgeEnd(currentAge);
         }
+        if (scoringManager != null) {
+            scoringManager.onPeerDisconnected(peerId, getLivePeerIds());
+        }
     }
 
     private void sendHello(PeerSession session) {
@@ -266,6 +274,9 @@ public class Peer {
         this.ringAssignment = assignment;
         if (disconnectionManager != null) {
             disconnectionManager.setRingAssignment(assignment);
+        }
+        if (scoringManager != null) {
+            scoringManager.setRingAssignment(assignment);
         }
 
         if (!cardDatabase.getAllWonderBoardNames().isEmpty()) {
@@ -367,6 +378,15 @@ public class Peer {
             case ACTION_ANNOUNCE -> handleActionAnnounce(msg, senderKey);
             case HAND_PASS -> handleHandPass(msg, senderKey);
             case AGE_END -> handleAgeEnd(msg, senderKey);
+            case SCORE_REPORT, GAME_END -> {
+                if (scoringManager != null) {
+                    try {
+                        scoringManager.handleMessage(msg, getLivePeerIds());
+                    } catch (Exception e) {
+                        System.out.println("[SCORING ERROR] " + e.getMessage());
+                    }
+                }
+            }
             case ERROR, PING, PONG, DISCONNECT -> {
                 if (disconnectionManager != null) {
                     disconnectionManager.handleMessage(msg);
@@ -397,7 +417,7 @@ public class Peer {
             return;
         }
         try {
-            String json = "{\"text\":\"" + text.replace("\"", "\\\"") + "\"}";
+            String json = "{\"text\":\"" + text.replace("\\", "\\\\").replace("\"", "\\\"") + "\"}";
             transport.sendReliableMessage(MessageType.DIRECT_MESSAGE, json, session.getAddress(), session.getPort());
         } catch (Exception e) {
             System.out.println("DM failed: " + e.getMessage());
@@ -577,8 +597,53 @@ public class Peer {
             System.out.println("[AGE " + nextAge + " STARTED] Dealt " + currentHand.size()
                     + " cards to Seat " + ringAssignment.getLocalSeat() + ". Ready for Turn 1!");
         } else {
-            System.out.println("[PHASE] Age III Military Resolution complete! Ready for End-of-Game Scoring (Section 7.11).");
+            System.out.println("[PHASE] Age III Military Resolution complete! Broadcasting end-game score report...");
+            broadcastLocalEndGameScore();
         }
+    }
+
+    public void broadcastLocalEndGameScore() {
+        if (scoringManager == null) return;
+        try {
+            List<Integer> liveIds = getLivePeerIds();
+            GameManager.ScoreBreakdown breakdown;
+
+            if (ringAssignment != null) {
+                List<Integer> liveRing = new ArrayList<>();
+                for (int pid : ringAssignment.getRingOrder()) {
+                    if (liveIds.contains(pid)) {
+                        liveRing.add(pid);
+                    }
+                }
+                Map<Integer, WonderBoard> boards = new HashMap<>();
+                for (int pid : liveRing) {
+                    boards.put(pid, getWonderBoardForPeer(pid));
+                }
+                breakdown = gameManager.computeScoreBreakdown(localManifestPeerId, liveRing, boards);
+            } else {
+                breakdown = gameManager.computeScoreBreakdown(
+                        localManifestPeerId,
+                        getWonderBoardForPeer(localManifestPeerId)
+                );
+            }
+
+            scoringManager.broadcastScoreReport(liveIds, breakdown);
+        } catch (Exception e) {
+            System.out.println("[SCORING ERROR] " + e.getMessage());
+        }
+    }
+
+    private List<Integer> getLivePeerIds() {
+        List<Integer> liveIds = new ArrayList<>();
+        if (localManifestPeerId >= 0) {
+            liveIds.add(localManifestPeerId);
+        }
+        for (PeerSession session : sessionManager.getAllSessions()) {
+            if (!session.isDisconnected()) {
+                liveIds.add(session.getManifestPeerId());
+            }
+        }
+        return liveIds;
     }
 
     private void handleResourceQuery(Message msg, String senderKey) {
@@ -1236,7 +1301,7 @@ public class Peer {
             System.out.println("Chat is only available after the Lobby closes (RFC Section 7.12).");
             return;
         }
-        String json = "{\"text\":\"" + text.replace("\"", "\\\"") + "\"}";
+        String json = "{\"text\":\"" + text.replace("\\", "\\\\").replace("\"", "\\\"") + "\"}";
         for (PeerSession session : sessionManager.getAllSessions()) {
             if (session.isDisconnected()) continue;
             try {
@@ -1483,6 +1548,18 @@ public class Peer {
                 }
             }
 
+            else if (line.equalsIgnoreCase("/score")) {
+                peer.broadcastLocalEndGameScore();
+            }
+
+            else if (line.equalsIgnoreCase("/scores")) {
+                if (peer.scoringManager != null) {
+                    peer.scoringManager.printScoresSummary();
+                } else {
+                    System.out.println("Scoring has not started yet.");
+                }
+            }
+
             else if (!line.isEmpty()) {
 
                 System.out.println(
@@ -1491,7 +1568,7 @@ public class Peer {
                 System.out.println(
                         "Available commands: /roster, /gamestate, /start, "
                                 + "/sessions, /ring, /hand, /draft start, /choose, "
-                                + "/send, /group, /timeout, /error, /verbose on, /verbose off, /quit"
+                                + "/send, /group, /timeout, /error, /score, /scores, /verbose on, /verbose off, /quit"
                 );
             }
         }
