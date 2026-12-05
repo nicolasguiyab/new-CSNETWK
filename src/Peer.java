@@ -1,3 +1,4 @@
+
 import ceremony.RandomnessCeremony;
 import ceremony.RingAssignment;
 

@@ -1,6 +1,7 @@
-import network.ReliableUDPTransport;
-import network.ReceivedMessage;
-import protocol.MessageType;
+package tests;
+
+import src.network.ReliableUDPTransport;
+import src.protocol.MessageType;
 
 import java.net.DatagramSocket;
 import java.net.InetAddress;
