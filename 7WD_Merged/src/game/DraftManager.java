@@ -1,4 +1,3 @@
-
 package game;
 
 import java.util.*;
@@ -90,6 +89,10 @@ public class DraftManager {
                         + ", Turn " + currentTurn
                         + " — COMMIT phase started."
         );
+    }
+
+    public synchronized void removeActivePeer(int peerId) {
+        activePeers.remove(peerId);
     }
 
     public synchronized boolean recordCommit(
@@ -201,10 +204,10 @@ public class DraftManager {
         activePeers.clear();
         commitments.clear();
         reveals.clear();
+        localSelection = null;
 
         phase = Phase.IDLE;
     }
-
 
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
@@ -272,7 +275,6 @@ public class DraftManager {
         return result.toString();
     }
 
-
     public static class LocalSelection {
         private final String cardId;
         private final String action;
@@ -307,7 +309,6 @@ public class DraftManager {
             return commitment;
         }
     }
-
 
     public synchronized LocalSelection selectCard(
             List<String> currentHand,
