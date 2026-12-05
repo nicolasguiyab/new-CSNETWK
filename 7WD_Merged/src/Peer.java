@@ -1,0 +1,3597 @@
+import ceremony.RandomnessCeremony;
+import ceremony.RingAssignment;
+
+import data.CardDatabase;
+import data.WonderBoard;
+import data.ResourceType;
+import data.Card;
+import data.WonderStage;
+
+import lobby.*;
+
+import network.ReceivedMessage;
+import network.ReliableUDPTransport;
+
+import protocol.Message;
+import protocol.MessageType;
+
+import session.PeerSession;
+import session.SessionManager;
+
+import game.*;
+
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import java.net.DatagramSocket;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.*;
+import java.util.concurrent.*;
+
+
+public class Peer {
+
+    private final String displayName;
+    private final int gamePort;
+    private final int lobbyPort;
+    private final byte[] sessionId;
+    private final String localLobbyPeerId;
+    private final boolean useBothWonderSides;
+
+
+    private int localManifestPeerId = -1;
+    private volatile boolean verbose;
+
+    private final LobbyManager lobbyManager;
+    private final LobbyService lobbyService;
+    private final SessionManager sessionManager;
+    private final CardDatabase cardDatabase;
+    private final Set<String> processedActionAnnouncements = new HashSet<>();
+    private final Map<Integer, Message> deferredCardCommits =
+            new HashMap<>();
+
+    private DatagramSocket gameSocket;
+    private ReliableUDPTransport transport;
+    private RandomnessCeremony randomnessCeremony;
+    private RingAssignment ringAssignment;
+    private final DraftManager draftManager = new DraftManager();
+    private WonderBoard localWonderBoard;
+    private List<String> currentHand = List.of();
+    private int currentAge = 0;
+    private PendingBuild pendingBuild;
+    private GameManager gameManager;
+    // HAND_PASS synchronization
+    private final Set<Integer> receivedHandPasses = new HashSet<>();
+    private boolean localHandPassSent = false;
+    private List<String> incomingHand = new ArrayList<>();
+    private final List<ResourcePurchase> currentBuildPurchases =
+            new ArrayList<>();
+    private final ScheduledExecutorService tradeTimeoutExecutor =
+            Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread thread = new Thread(r, "trade-timeout");
+                thread.setDaemon(true);
+                return thread;
+            });
+
+    public Peer(String displayName, String roomCode, int gamePort, int lobbyPort, boolean verbose) throws Exception {
+        this(displayName, roomCode, gamePort, lobbyPort, verbose, false, "resources");
+    }
+
+    public Peer(
+            String displayName,
+            String roomCode,
+            int gamePort,
+            int lobbyPort,
+            boolean verbose,
+            boolean useBothWonderSides,
+            String resourcesDir) throws Exception {
+        this.displayName = displayName;
+        this.gamePort = gamePort;
+        this.lobbyPort = lobbyPort;
+        this.verbose = verbose;
+        this.useBothWonderSides = useBothWonderSides;
+        this.sessionId = deriveSessionId(roomCode);
+        this.localLobbyPeerId = generateRandomHex(16);
+
+        this.cardDatabase = new CardDatabase();
+        this.gameManager = new GameManager(cardDatabase);
+        try {
+            this.cardDatabase.loadAll(resourcesDir);
+        } catch (Exception e) {
+            System.out.println("[WARN] Could not load CSV card data from '" + resourcesDir + "': " + e.getMessage());
+        }
+
+        this.lobbyManager = new LobbyManager();
+        this.sessionManager = new SessionManager();
+        this.lobbyService = new LobbyService(
+                sessionId, localLobbyPeerId, displayName, gamePort, lobbyPort, lobbyManager, verbose
+        );
+        this.lobbyService.setOnLobbyClosed(this::onLobbyClosed);
+    }
+
+    private byte[] deriveSessionId(String roomCode) throws Exception {
+        byte[] full = MessageDigest.getInstance("SHA-256").digest(roomCode.getBytes(StandardCharsets.UTF_8));
+        return Arrays.copyOf(full, 16);
+    }
+
+    private String generateRandomHex(int numBytes) {
+        byte[] b = new byte[numBytes];
+        new SecureRandom().nextBytes(b);
+        StringBuilder sb = new StringBuilder();
+        for (byte x : b) sb.append(String.format("%02x", x & 0xFF));
+        return sb.toString();
+    }
+
+    public void start() throws Exception {
+        System.out.println("=== 7WD PEER (" + displayName + ") | Port: " + gamePort + " | Verbose: " + verbose + " ===");
+        lobbyService.start();
+        System.out.println("Commands: /roster | /start | /sessions | /ring | /send <peerId> <msg> | /group <msg> | /verbose on|off | /quit");
+    }
+
+    private void onLobbyClosed(Map<Integer, PeerInfo> manifest) {
+        try {
+            System.out.println("\n[PHASE] Lobby closed! Starting Session Discovery (HELLO)...");
+            for (Map.Entry<Integer, PeerInfo> entry : manifest.entrySet()) {
+                if (entry.getValue().getLobbyPeerId().equals(localLobbyPeerId)) {
+                    localManifestPeerId = entry.getKey();
+                } else {
+                    PeerInfo info = entry.getValue();
+                    sessionManager.addSession(
+                            String.valueOf(entry.getKey()),
+                            info.getDisplayName(),
+                            info.getAddress(),
+                            info.getPort()
+                    );
+                }
+            }
+
+            // Initialize a game state for every player in the manifest.
+            gameManager.initializePlayers(manifest.keySet());
+
+            System.out.println(
+                    "[GAME STATE] Initialized "
+                            + gameManager.getAllPlayerStates().size()
+                            + " player states."
+            );
+
+            gameSocket = new DatagramSocket(gamePort);
+            transport = new ReliableUDPTransport(gameSocket, sessionId, localManifestPeerId, verbose);
+            transport.setOnChannelFailed(this::handleChannelFailed);
+
+            randomnessCeremony = new RandomnessCeremony(
+                    localManifestPeerId, sessionManager, transport, useBothWonderSides, cardDatabase
+            );
+            randomnessCeremony.setOnCeremonyComplete(this::onCeremonyComplete);
+
+            transport.start(this::handleTransportMessage);
+
+            for (PeerSession session : sessionManager.getAllSessions()) {
+                sendHello(session);
+            }
+        } catch (Exception e) {
+            System.out.println("Session startup error: " + e.getMessage());
+        }
+    }
+
+    private void handleChannelFailed(String channelKey) {
+        PeerSession failed = sessionManager.getSessionByChannelKey(channelKey);
+        if (failed != null && !failed.isDisconnected()) {
+            failed.markDisconnected();
+            System.out.println("[DISCONNECTED] Peer " + failed.getManifestPeerId() + " (" + failed.getDisplayName() + ") failed channel.");
+            checkHelloBarrierAndStartCeremony();
+            if (randomnessCeremony != null) {
+                randomnessCeremony.onPeerDisconnected(failed.getManifestPeerId());
+            }
+        }
+    }
+
+    private void sendHello(PeerSession session) {
+        if (session.isHelloSent()) return;
+        try {
+            transport.sendReliableMessage(MessageType.HELLO, "{}", session.getAddress(), session.getPort());
+            session.markHelloSent();
+        } catch (Exception e) {
+            System.out.println("Failed to send HELLO: " + e.getMessage());
+        }
+    }
+
+    private void checkHelloBarrierAndStartCeremony() {
+        if (randomnessCeremony == null || randomnessCeremony.getState() != RandomnessCeremony.State.IDLE) {
+            return;
+        }
+        for (PeerSession session : sessionManager.getAllSessions()) {
+            if (!session.isDisconnected() && !session.isHandshakeComplete()) {
+                return;
+            }
+        }
+        System.out.println("\n[PHASE] All HELLO handshakes complete! Starting Randomness Ceremony (Section 7.6)...");
+        randomnessCeremony.start();
+    }
+
+
+    private void onCeremonyComplete(RingAssignment assignment) {
+        this.ringAssignment = assignment;
+
+        if (!cardDatabase.getAllWonderBoardNames().isEmpty()) {
+
+            int playerCount = assignment.getRingOrder().size();
+
+            RingAssignment.WonderAssignment myWonder =
+                    assignment.getWonderForPeer(localManifestPeerId);
+
+            localWonderBoard = cardDatabase.getWonderBoard(
+                    myWonder.boardName(),
+                    myWonder.side()
+            );
+
+            // Generate the deterministic Age decks.
+            List<String> age1Deck = assignment.shuffleAgeDeck(
+                    1,
+                    cardDatabase.buildDeckForAge(1, playerCount, null)
+            );
+
+            List<String> age2Deck = assignment.shuffleAgeDeck(
+                    2,
+                    cardDatabase.buildDeckForAge(2, playerCount, null)
+            );
+
+            List<String> age3Deck = assignment.shuffleAgeDeck(
+                    3,
+                    cardDatabase.buildDeckForAge(
+                            3,
+                            playerCount,
+                            assignment.getSelectedGuilds()
+                    )
+            );
+
+            System.out.println("[DECKS READY] Age I=" + age1Deck.size()
+                    + " | Age II=" + age2Deck.size()
+                    + " | Age III=" + age3Deck.size()
+                    + (localWonderBoard != null
+                    ? " | Starting Resource=" + localWonderBoard.getStartingResource()
+                    : ""));
+
+            // RFC Section 7.7: Deal seven cards to this peer's seat.
+            currentHand = new ArrayList<>(
+                    assignment.dealHandForLocalSeat(age1Deck, 7)
+            );
+
+            currentAge = 1;
+
+            System.out.println("[AGE I DEAL COMPLETE] Seat "
+                    + assignment.getLocalSeat()
+                    + " locally assigned "
+                    + currentHand.size()
+                    + " cards. The hand was NOT transmitted.");
+        }
+
+        System.out.println(
+                "[PHASE] Ready for Age I Draft Turn 1 (Section 7.8)!"
+        );
+    }
+
+
+    private void handleTransportMessage(ReceivedMessage received) {
+        Message msg = received.getMessage();
+        String senderKey = String.valueOf(msg.getSenderPeerId());
+        PeerSession session = sessionManager.getSession(senderKey);
+
+        switch (msg.getType()) {
+            case HELLO -> {
+                if (session != null) {
+                    session.markHelloReceived();
+                    try {
+                        transport.sendReliableMessage(MessageType.HELLO_ACK, "{}", received.getSenderAddress(), received.getSenderPort());
+                        session.markHelloAckSent();
+                        if (session.isHandshakeComplete()) {
+                            System.out.println("[HANDSHAKE COMPLETE] Peer " + senderKey);
+                            checkHelloBarrierAndStartCeremony();
+                        }
+                    } catch (Exception e) {
+                        System.out.println("Failed to send HELLO_ACK: " + e.getMessage());
+                    }
+                }
+            }
+            case HELLO_ACK -> {
+                if (session != null) {
+                    session.markHelloAckReceived();
+                    if (session.isHandshakeComplete()) {
+                        System.out.println("[HANDSHAKE COMPLETE] Peer " + senderKey);
+                        checkHelloBarrierAndStartCeremony();
+                    }
+                }
+            }
+            case SEED_COMMIT, SEED_REVEAL, RING_CONFIRM -> {
+                if (randomnessCeremony != null) {
+                    randomnessCeremony.handleMessage(msg);
+                }
+            }
+            case CARD_COMMIT -> handleCardCommit(msg, senderKey);
+            case DISCONNECT -> {
+                if (session != null && !session.isDisconnected()) {
+                    session.markDisconnected();
+                    System.out.println("[DISCONNECT] Peer " + senderKey + " disconnected.");
+                    checkHelloBarrierAndStartCeremony();
+                    if (randomnessCeremony != null) {
+                        randomnessCeremony.onPeerDisconnected(session.getManifestPeerId());
+                    }
+                }
+            }
+            case RESOURCE_BUY -> handleResourceBuy(msg, senderKey);
+            case RESOURCE_OFFER -> handleResourceOffer(msg, senderKey);
+            case RESOURCE_QUERY -> {
+                if (localManifestPeerId == 2) {
+                    System.out.println(
+                            "[TEST] Ignoring RESOURCE_QUERY from Peer " + senderKey
+                    );
+                } else {
+                    handleResourceQuery(msg, senderKey);
+                }
+            }
+            case CARD_REVEAL -> handleCardReveal(msg, senderKey);
+            case ACTION_ANNOUNCE -> handleActionAnnounce(msg, senderKey);
+            case HAND_PASS -> handleHandPass(msg, senderKey);
+            case ERROR -> System.err.println("[ERROR from Peer " + senderKey + "] " + msg.getPayload());
+            case DIRECT_MESSAGE -> System.out.println("[DM from Peer " + senderKey + "] " + msg.getPayload());
+            case GROUP_MESSAGE -> System.out.println("[GROUP from Peer " + senderKey + "] " + msg.getPayload());
+            default -> System.out.println("[UNHANDLED] " + msg.getType() + " from Peer " + senderKey);
+        }
+    }
+
+    public void sendDirectMessage(String targetPeerId, String text) {
+        if (transport == null) {
+            System.out.println("Chat is only available after the Lobby closes (RFC Section 7.12).");
+            return;
+        }
+        PeerSession session = sessionManager.getSession(targetPeerId);
+        if (session == null) {
+            System.out.println("Peer not found: " + targetPeerId);
+            return;
+        }
+        try {
+            String json = "{\"text\":\"" + text.replace("\"", "\\\"") + "\"}";
+            transport.sendReliableMessage(MessageType.DIRECT_MESSAGE, json, session.getAddress(), session.getPort());
+        } catch (Exception e) {
+            System.out.println("DM failed: " + e.getMessage());
+        }
+    }
+
+    private boolean sendToPeer(
+            int peerId,
+            MessageType messageType,
+            String jsonPayload) {
+
+        if (transport == null) {
+            System.out.println("[NETWORK] Transport is not ready.");
+            return false;
+        }
+
+        PeerSession session =
+                sessionManager.getSession(String.valueOf(peerId));
+
+        if (session == null || session.isDisconnected()) {
+            System.out.println(
+                    "[NETWORK] Peer " + peerId + " is unavailable."
+            );
+            return false;
+        }
+
+        try {
+            transport.sendReliableMessage(
+                    messageType,
+                    jsonPayload,
+                    session.getAddress(),
+                    session.getPort()
+            );
+
+            return true;
+
+        } catch (Exception e) {
+            System.out.println(
+                    "[NETWORK] Failed to send "
+                            + messageType + " to Peer "
+                            + peerId + ": " + e.getMessage()
+            );
+
+            return false;
+        }
+    }
+
+    private boolean requestResourceFromNeighbor(
+            int sellerPeerId,
+            ResourceType resource,
+            int quantity) {
+
+        if (ringAssignment == null) {
+            System.out.println("[TRADE] Ring assignment is not ready.");
+            return false;
+        }
+
+        if (resource == null || quantity <= 0) {
+            System.out.println("[TRADE] Invalid resource request.");
+            return false;
+        }
+
+        // Only the immediate left and right neighbors may trade.
+        int leftPeerId = ringAssignment.getLeftNeighborPeerId();
+        int rightPeerId = ringAssignment.getRightNeighborPeerId();
+
+        if (sellerPeerId != leftPeerId
+                && sellerPeerId != rightPeerId) {
+
+            System.out.println(
+                    "[TRADE] Peer " + sellerPeerId
+                            + " is not an eligible trading neighbor."
+            );
+
+            return false;
+        }
+
+        String jsonPayload = String.format(
+                Locale.ROOT,
+                "{\"resource\":\"%s\",\"qty\":%d}",
+                resource.name(),
+                quantity
+        );
+
+        if (pendingResourceRequests.containsKey(sellerPeerId)) {
+            System.out.println(
+                    "[TRADE] Already waiting for an offer from Peer "
+                            + sellerPeerId
+            );
+            return false;
+        }
+
+        pendingResourceRequests.put(
+                sellerPeerId,
+                new ResourceRequest(resource, quantity)
+        );
+
+        boolean sent = sendToPeer(
+                sellerPeerId,
+                MessageType.RESOURCE_QUERY,
+                jsonPayload
+        );
+
+
+        if (!sent) {
+            pendingResourceRequests.remove(sellerPeerId);
+        }
+
+        if (sent) {
+            System.out.println(
+                    "[TRADE QUERY] Requested "
+                            + quantity + " " + resource
+                            + " from Peer " + sellerPeerId
+            );
+        }
+
+        return sent;
+    }
+
+    private void handleResourceQuery(Message msg, String senderKey) {
+
+        int buyerPeerId = msg.getSenderPeerId();
+
+        PeerSession session = sessionManager.getSession(senderKey);
+
+        if (session == null || session.isDisconnected()) {
+            System.out.println("[TRADE] Query from unknown or disconnected peer.");
+            return;
+        }
+
+        // Parse the requested resource and quantity.
+        Pattern pattern = Pattern.compile(
+                "\\{\"resource\":\"([A-Z]+)\",\"qty\":(\\d+)\\}"
+        );
+
+        Matcher matcher = pattern.matcher(msg.getPayload());
+
+        if (!matcher.matches()) {
+            System.out.println("[TRADE] Invalid RESOURCE_QUERY payload.");
+            return;
+        }
+
+        ResourceType resource;
+
+        try {
+            resource = ResourceType.valueOf(matcher.group(1));
+        } catch (IllegalArgumentException e) {
+            System.out.println("[TRADE] Unknown resource requested.");
+            return;
+        }
+
+        int requestedQuantity = Integer.parseInt(matcher.group(2));
+
+        if (requestedQuantity <= 0) {
+            System.out.println("[TRADE] Invalid requested quantity.");
+            return;
+        }
+
+        // Only immediate neighbors are eligible for trading.
+        if (ringAssignment == null) {
+            return;
+        }
+
+        int leftPeerId = ringAssignment.getLeftNeighborPeerId();
+        int rightPeerId = ringAssignment.getRightNeighborPeerId();
+
+        if (buyerPeerId != leftPeerId && buyerPeerId != rightPeerId) {
+            System.out.println("[TRADE] Request rejected: buyer is not a neighbor.");
+            return;
+        }
+
+        PlayerState sellerState = getPlayerState(localManifestPeerId);
+
+        if (sellerState == null) {
+            System.out.println("[TRADE] Local player state is unavailable.");
+            return;
+        }
+
+        int available = sellerState.getTradableResourceCount(
+                resource,
+                cardDatabase,
+                localWonderBoard
+        );
+
+        int offeredQuantity = Math.min(
+                requestedQuantity,
+                available
+        );
+
+        int pricePerUnit = getPriceForBuyer(
+                buyerPeerId,
+                resource
+        );
+
+        String response = String.format(
+                Locale.ROOT,
+                "{\"resource\":\"%s\",\"qty_available\":%d,\"price_per_unit\":%d}",
+                resource.name(),
+                offeredQuantity,
+                pricePerUnit
+        );
+
+        if (offeredQuantity > 0) {
+            outgoingResourceOffers.put(
+                    buyerPeerId,
+                    new ResourceOfferData(
+                            resource,
+                            offeredQuantity,
+                            pricePerUnit
+                    )
+            );
+        }
+
+        sendToPeer(
+                buyerPeerId,
+                MessageType.RESOURCE_OFFER,
+                response
+        );
+
+        System.out.println(
+                "[RESOURCE OFFER] Offered "
+                        + offeredQuantity + " " + resource
+                        + " to Peer " + buyerPeerId
+        );
+    }
+
+
+
+    private void handleActionAnnounce(Message msg, String senderKey) {
+
+        int senderPeerId = msg.getSenderPeerId();
+
+        PeerSession session = sessionManager.getSession(senderKey);
+
+        if (session == null || session.isDisconnected()) {
+            System.out.println("[ACTION] Unknown or disconnected peer.");
+            return;
+        }
+
+        String payload = msg.getPayload();
+
+        // Extract the action type.
+        Matcher actionMatcher = Pattern.compile(
+                "\"action\"\\s*:\\s*\"(BUILD|WONDER_STAGE|DISCARD)\""
+        ).matcher(payload);
+
+        if (!actionMatcher.find()) {
+            System.out.println("[ACTION] Invalid action announcement.");
+            return;
+        }
+
+        String action = actionMatcher.group(1);
+
+        DraftManager.CardReveal reveal =
+                draftManager.getReveal(senderPeerId);
+
+        if (reveal == null) {
+            System.out.println(
+                    "[ACTION] No accepted reveal found for peer "
+                            + senderPeerId
+            );
+            return;
+        }
+
+        boolean validAction = reveal.getAction().equals(action);
+
+        // RFC 7WD-1 Section 7.9:
+        // A committed BUILD may become a DISCARD if resource trading
+        // cannot provide the required resources within the allowed time.
+        boolean validBuildFallback =
+                "BUILD".equals(reveal.getAction())
+                        && "DISCARD".equals(action);
+
+        if (!validAction && !validBuildFallback) {
+            System.out.println(
+                    "[ACTION] Announcement does not match the revealed action."
+            );
+            return;
+        }
+
+        if (draftManager.getPhase() != DraftManager.Phase.RESOLVED) {
+            System.out.println(
+                    "[ACTION] Draft is not ready for action announcements."
+            );
+            return;
+        }
+
+        // Extract the age and turn.
+        Matcher ageMatcher = Pattern.compile(
+                "\"age\"\\s*:\\s*(\\d+)"
+        ).matcher(payload);
+
+        Matcher turnMatcher = Pattern.compile(
+                "\"turn\"\\s*:\\s*(\\d+)"
+        ).matcher(payload);
+
+        if (!ageMatcher.find() || !turnMatcher.find()) {
+            System.out.println("[ACTION] Missing age or turn.");
+            return;
+        }
+
+        int age = Integer.parseInt(ageMatcher.group(1));
+        int turn = Integer.parseInt(turnMatcher.group(1));
+
+        if (age != currentAge) {
+            System.out.println("[ACTION] Announcement belongs to another age.");
+            return;
+        }
+
+        if (turn != draftManager.getCurrentTurn()) {
+            System.out.println(
+                    "[ACTION] Announcement belongs to another turn."
+            );
+            return;
+        }
+
+        if (age < 1 || age > 3 || turn < 1 || turn > 6) {
+            System.out.println("[ACTION] Invalid age or turn.");
+            return;
+        }
+
+        String announcementKey =
+                senderPeerId + "-" + age + "-" + turn;
+
+        if (processedActionAnnouncements.contains(announcementKey)) {
+            System.out.println(
+                    "[ACTION] Duplicate announcement ignored."
+            );
+            return;
+        }
+
+        // =========================================================
+        // BUILD
+        // =========================================================
+        if ("BUILD".equals(action)) {
+
+            Matcher cardMatcher = Pattern.compile(
+                    "\"card_id\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\""
+            ).matcher(payload);
+
+            if (!cardMatcher.find()) {
+                System.out.println(
+                        "[ACTION] BUILD announcement has no card_id."
+                );
+                return;
+            }
+
+            String cardId = cardMatcher.group(1);
+
+            if (!cardId.equals(reveal.getCardId())) {
+                System.out.println(
+                        "[ACTION] BUILD card does not match the accepted reveal."
+                );
+                return;
+            }
+
+            Card card = cardDatabase.getCard(cardId, age);
+
+            if (card == null) {
+                System.out.println(
+                        "[ACTION] Card not found in database: " + cardId
+                );
+                return;
+            }
+
+            if (card.getAge() != age) {
+                System.out.println(
+                        "[ACTION] Card age mismatch: " + cardId
+                                + " | Database Age: " + card.getAge()
+                                + " | Announcement Age: " + age
+                );
+                return;
+            }
+
+            // Read the announced coin payment.
+            Matcher coinsMatcher = Pattern.compile(
+                    "\"coins\"\\s*:\\s*(\\d+)"
+            ).matcher(payload);
+
+            if (!coinsMatcher.find()) {
+                System.out.println(
+                        "[ACTION] Missing coin payment information."
+                );
+                return;
+            }
+
+            int announcedCoins = Integer.parseInt(coinsMatcher.group(1));
+
+            // Determine the expected card payment.
+            PlayerState buyerState =
+                    gameManager.getOrCreatePlayerState(senderPeerId);
+
+            boolean isFree = card.canChainFrom(
+                    buyerState.getBuiltCards()
+            );
+
+            int expectedCoins = isFree ? 0 : card.getCoinCost();
+
+            if (announcedCoins != expectedCoins) {
+                System.out.println(
+                        "[ACTION] Incorrect BUILD coin payment."
+                );
+                return;
+            }
+
+            // Read resources_bought.
+            Matcher resourcesMatcher = Pattern.compile(
+                    "\"resources_bought\"\\s*:\\s*\\[(.*?)\\]"
+            ).matcher(payload);
+
+            if (!resourcesMatcher.find()) {
+                System.out.println(
+                        "[ACTION] Missing resources_bought."
+                );
+                return;
+            }
+
+            String resourcesJson = resourcesMatcher.group(1);
+
+            List<TradeSettlement> settlements;
+
+            try {
+                settlements = validateTradeSettlements(
+                        resourcesJson,
+                        senderPeerId
+                );
+            } catch (IllegalArgumentException e) {
+                System.out.println(
+                        "[ACTION] Invalid trade settlement: " + e.getMessage()
+                );
+                return;
+            }
+
+            // Parse the purchased resources.
+            Map<ResourceType, Integer> purchasedResources =
+                    new EnumMap<>(ResourceType.class);
+
+            Pattern purchasePattern = Pattern.compile(
+                    "\\{\\s*\"from_seat\"\\s*:\\s*(\\d+)"
+                            + "\\s*,\\s*\"resource\"\\s*:\\s*\"([A-Z]+)\""
+                            + "\\s*,\\s*\"qty\"\\s*:\\s*(\\d+)\\s*\\}"
+            );
+
+            Matcher purchaseMatcher =
+                    purchasePattern.matcher(resourcesJson);
+
+            int parsedPurchases = 0;
+
+            while (purchaseMatcher.find()) {
+
+                parsedPurchases++;
+
+                int sellerSeat =
+                        Integer.parseInt(purchaseMatcher.group(1));
+
+                ResourceType resource;
+
+                try {
+                    resource = ResourceType.valueOf(
+                            purchaseMatcher.group(2)
+                    );
+                } catch (IllegalArgumentException e) {
+                    System.out.println(
+                            "[ACTION] Unknown purchased resource."
+                    );
+                    return;
+                }
+
+                int quantity =
+                        Integer.parseInt(purchaseMatcher.group(3));
+
+                if (quantity <= 0
+                        || sellerSeat < 0
+                        || sellerSeat >= ringAssignment.getRingOrder().size()) {
+
+                    System.out.println(
+                            "[ACTION] Invalid resource purchase."
+                    );
+                    return;
+                }
+
+                int sellerPeerId =
+                        ringAssignment.getRingOrder().get(sellerSeat);
+
+                if (sellerPeerId == senderPeerId) {
+                    System.out.println(
+                            "[ACTION] A player cannot buy resources from themselves."
+                    );
+                    return;
+                }
+
+                purchasedResources.merge(
+                        resource,
+                        quantity,
+                        Integer::sum
+                );
+            }
+
+            // Ensure every settlement corresponds to a parsed purchase.
+            if (settlements.size() != parsedPurchases) {
+                System.out.println(
+                        "[ACTION] Trade settlement count does not match purchases."
+                );
+                return;
+            }
+
+            // Ensure the purchased resources cover the card's missing
+            // production requirements.
+            Map<ResourceType, Integer> missingResources =
+                    gameManager.getMissingResourcesForBuild(
+                            senderPeerId,
+                            cardId,
+                            age,
+                            getWonderBoardForPeer(senderPeerId)
+                    );
+
+            for (Map.Entry<ResourceType, Integer> entry
+                    : missingResources.entrySet()) {
+
+                int purchasedQuantity =
+                        purchasedResources.getOrDefault(
+                                entry.getKey(),
+                                0
+                        );
+
+                if (purchasedQuantity < entry.getValue()) {
+                    System.out.println(
+                            "[ACTION] Purchased resources do not cover "
+                                    + "the card's missing requirements."
+                    );
+                    return;
+                }
+            }
+
+            // Calculate the total trade cost.
+            int totalTradeCost = 0;
+
+            for (TradeSettlement settlement : settlements) {
+                totalTradeCost += settlement.coins;
+            }
+
+            // The buyer and seller already updated their local balances
+            // when they processed RESOURCE_BUY. Other peers have not.
+            boolean localPeerParticipatedInTrade = false;
+
+            for (TradeSettlement settlement : settlements) {
+
+                if (localManifestPeerId == settlement.buyerPeerId
+                        || localManifestPeerId == settlement.sellerPeerId) {
+
+                    localPeerParticipatedInTrade = true;
+                    break;
+                }
+            }
+
+            // Validate the buyer's total available coins before applying
+            // the BUILD or any third-party trade settlements.
+            int requiredCoins = announcedCoins;
+
+            if (!localPeerParticipatedInTrade) {
+                requiredCoins += totalTradeCost;
+            }
+
+            if (buyerState.getCoins() < requiredCoins) {
+                System.out.println(
+                        "[ACTION] Buyer cannot afford the announced costs."
+                );
+                return;
+            }
+
+            // Apply the BUILD only after all the above validations.
+            boolean success = gameManager.applyBuild(
+                    senderPeerId,
+                    cardId,
+                    age,
+                    getWonderBoardForPeer(senderPeerId),
+                    purchasedResources
+            );
+
+            if (!success) {
+                System.out.println(
+                        "[GAME] Could not apply BUILD announcement from peer "
+                                + senderPeerId
+                );
+                return;
+            }
+
+            // Apply trade settlements on peers that did not participate
+            // in the individual transaction.
+            for (TradeSettlement settlement : settlements) {
+
+                if (localManifestPeerId == settlement.buyerPeerId
+                        || localManifestPeerId == settlement.sellerPeerId) {
+                    continue;
+                }
+
+                PlayerState settlementBuyer =
+                        gameManager.getOrCreatePlayerState(
+                                settlement.buyerPeerId
+                        );
+
+                PlayerState settlementSeller =
+                        gameManager.getOrCreatePlayerState(
+                                settlement.sellerPeerId
+                        );
+
+                if (!settlementBuyer.spendCoins(settlement.coins)) {
+                    System.out.println(
+                            "[ACTION] Trade settlement failed: "
+                                    + "insufficient buyer coins."
+                    );
+                    return;
+                }
+
+                settlementSeller.addCoins(settlement.coins);
+            }
+
+            System.out.println(
+                    "[PUBLIC ACTION] Peer " + senderPeerId
+                            + " built " + cardId
+                            + " | Age " + age
+                            + " | Turn " + turn
+            );
+
+            processedActionAnnouncements.add(announcementKey);
+
+            trySendHandPass();
+
+            // =========================================================
+            // WONDER STAGE
+            // =========================================================
+        } else if ("WONDER_STAGE".equals(action)) {
+
+            Matcher stageMatcher = Pattern.compile(
+                    "\"stage_index\"\\s*:\\s*(\\d+)"
+            ).matcher(payload);
+
+            if (!stageMatcher.find()) {
+                System.out.println(
+                        "[ACTION] Missing Wonder Stage index."
+                );
+                return;
+            }
+
+            int stageIndex =
+                    Integer.parseInt(stageMatcher.group(1));
+
+            WonderBoard board =
+                    getWonderBoardForPeer(senderPeerId);
+
+            boolean success = gameManager.applyWonderStage(
+                    senderPeerId,
+                    stageIndex,
+                    board
+            );
+
+            if (!success) {
+                System.out.println(
+                        "[GAME] Could not apply Wonder Stage announcement."
+                );
+                return;
+            }
+
+            System.out.println(
+                    "[PUBLIC ACTION] Peer " + senderPeerId
+                            + " completed Wonder Stage " + stageIndex
+                            + " | Age " + age
+                            + " | Turn " + turn
+            );
+
+            processedActionAnnouncements.add(announcementKey);
+
+            trySendHandPass();
+
+            // =========================================================
+            // DISCARD
+            // =========================================================
+        } else if ("DISCARD".equals(action)) {
+
+            boolean success =
+                    gameManager.applyDiscard(senderPeerId);
+
+            if (!success) {
+                System.out.println(
+                        "[GAME] Could not apply DISCARD announcement."
+                );
+                return;
+            }
+
+            System.out.println(
+                    "[PUBLIC ACTION] Peer " + senderPeerId
+                            + " discarded a card"
+                            + " | Age " + age
+                            + " | Turn " + turn
+            );
+
+            processedActionAnnouncements.add(announcementKey);
+
+            trySendHandPass();
+        }
+    }
+
+
+    private void handleHandPass(Message msg, String senderKey) {
+
+        int senderPeerId = msg.getSenderPeerId();
+
+        PeerSession session = sessionManager.getSession(senderKey);
+
+        if (session == null || session.isDisconnected()) {
+            System.out.println("[HAND_PASS] Unknown or disconnected sender.");
+            return;
+        }
+
+        if (draftManager.getPhase() != DraftManager.Phase.RESOLVED) {
+            System.out.println("[HAND_PASS] Draft has not been resolved.");
+            return;
+        }
+
+        int age = draftManager.getCurrentAge();
+        int turn = draftManager.getCurrentTurn();
+
+        // Determine which neighbor should send us a hand.
+        int expectedSender;
+
+        if (age == 1 || age == 3) {
+            expectedSender = ringAssignment.getRightNeighborPeerId();
+        } else if (age == 2) {
+            expectedSender = ringAssignment.getLeftNeighborPeerId();
+        } else {
+            System.out.println("[HAND_PASS] Invalid Age.");
+            return;
+        }
+
+        if (senderPeerId != expectedSender) {
+            System.out.println("[HAND_PASS] Message received from the wrong neighbor.");
+            return;
+        }
+
+        if (receivedHandPasses.contains(senderPeerId)) {
+            System.out.println("[HAND_PASS] Duplicate hand pass ignored.");
+            return;
+        }
+
+        Matcher ageMatcher = Pattern.compile(
+                "\"age\"\\s*:\\s*(\\d+)"
+        ).matcher(msg.getPayload());
+
+        Matcher turnMatcher = Pattern.compile(
+                "\"turn\"\\s*:\\s*(\\d+)"
+        ).matcher(msg.getPayload());
+
+        Matcher cardsMatcher = Pattern.compile(
+                "\"cards\"\\s*:\\s*\\[(.*?)]"
+        ).matcher(msg.getPayload());
+
+        if (!ageMatcher.find() || !turnMatcher.find()
+                || !cardsMatcher.find()) {
+            System.out.println("[HAND_PASS] Invalid payload.");
+            return;
+        }
+
+        int receivedAge = Integer.parseInt(ageMatcher.group(1));
+        int receivedTurn = Integer.parseInt(turnMatcher.group(1));
+
+        if (receivedAge != age || receivedTurn != turn) {
+            System.out.println("[HAND_PASS] Wrong Age or Turn.");
+            return;
+        }
+
+        List<String> cards = new ArrayList<>();
+        Matcher cardMatcher = Pattern.compile(
+                "\"((?:\\\\.|[^\"\\\\])*)\""
+        ).matcher(cardsMatcher.group(1));
+
+        while (cardMatcher.find()) {
+            String card = cardMatcher.group(1)
+                    .replace("\\\"", "\"")
+                    .replace("\\\\", "\\");
+
+            cards.add(card);
+        }
+
+        int expectedCardCount = (turn == 6) ? 0 : 7 - turn;
+
+        if (cards.size() != expectedCardCount) {
+            System.out.println(
+                    "[HAND_PASS] Incorrect number of cards. Expected "
+                            + expectedCardCount + ", received " + cards.size()
+            );
+            return;
+        }
+
+        incomingHand = new ArrayList<>(cards);
+        receivedHandPasses.add(senderPeerId);
+
+        System.out.println(
+                "[HAND_PASS RECEIVED] From Peer " + senderPeerId
+                        + " | Cards: " + incomingHand.size()
+        );
+
+        tryCompleteHandPass();
+    }
+
+
+    public void sendGroupMessage(String text) {
+        if (transport == null) {
+            System.out.println("Chat is only available after the Lobby closes (RFC Section 7.12).");
+            return;
+        }
+        String json = "{\"text\":\"" + text.replace("\"", "\\\"") + "\"}";
+        for (PeerSession session : sessionManager.getAllSessions()) {
+            try {
+                transport.sendReliableMessage(MessageType.GROUP_MESSAGE, json, session.getAddress(), session.getPort());
+            } catch (Exception e) {
+                System.out.println("Group message failed to Peer " + session.getManifestPeerId());
+            }
+        }
+    }
+
+    public void setVerbose(boolean verbose) {
+        this.verbose = verbose;
+        lobbyService.setVerbose(verbose);
+        if (transport != null) transport.setVerbose(verbose);
+        System.out.println("Verbose mode: " + (verbose ? "ON" : "OFF"));
+    }
+
+    public void stop() {
+        if (randomnessCeremony != null) randomnessCeremony.shutdown();
+        if (transport != null) transport.stop();
+        lobbyService.stop();
+    }
+
+
+    public static void main(String[] args) throws Exception {
+
+        if (args.length < 4) {
+            System.out.println(
+                    "Usage: java Peer <displayName> <roomCode> <gamePort> <lobbyPort> [--verbose] [--both-sides] [--resources <dir>]"
+            );
+            return;
+        }
+
+        boolean verbose = false;
+        boolean bothSides = false;
+        String resourcesDir = "resources";
+
+        for (int i = 4; i < args.length; i++) {
+
+            if (args[i].equalsIgnoreCase("--verbose")) {
+                verbose = true;
+            }
+            else if (args[i].equalsIgnoreCase("--both-sides")) {
+                bothSides = true;
+            }
+            else if (args[i].equalsIgnoreCase("--resources")
+                    && i + 1 < args.length) {
+
+                resourcesDir = args[++i];
+            }
+        }
+
+        Peer peer = new Peer(
+                args[0],
+                args[1],
+                Integer.parseInt(args[2]),
+                Integer.parseInt(args[3]),
+                verbose,
+                bothSides,
+                resourcesDir
+        );
+
+        peer.start();
+
+        Scanner sc = new Scanner(System.in);
+
+        while (true) {
+
+            String line = sc.nextLine().trim();
+
+            if (line.equalsIgnoreCase("/quit")) {
+                break;
+            }
+
+            else if (line.equalsIgnoreCase("/start")) {
+                peer.lobbyService.broadcastStartVote();
+            }
+
+            else if (line.equalsIgnoreCase("/verbose on")) {
+                peer.setVerbose(true);
+            }
+
+            else if (line.equalsIgnoreCase("/verbose off")) {
+                peer.setVerbose(false);
+            }
+
+            else if (line.equalsIgnoreCase("/roster")) {
+
+                peer.lobbyManager.getAllPeers().forEach(p ->
+                        System.out.println(
+                                p.getDisplayName()
+                                        + " (" + p.getLobbyPeerId().substring(0, 8)
+                                        + "...) @ "
+                                        + p.getAddress()
+                                        + ":" + p.getPort()
+                        )
+                );
+            }
+
+            else if (line.equalsIgnoreCase("/gamestate")) {
+                peer.displayGameState();
+            }
+
+            else if (line.equalsIgnoreCase("/sessions")) {
+
+                System.out.println(
+                        "Local Manifest Peer ID: "
+                                + peer.localManifestPeerId
+                );
+
+                peer.sessionManager.getAllSessions().forEach(s ->
+                        System.out.println(
+                                "Peer " + s.getManifestPeerId()
+                                        + " (" + s.getDisplayName() + ")"
+                                        + " | Handshake=" + s.isHandshakeComplete()
+                                        + " | Seat=" + s.getSeat()
+                                        + " | Wonder=" + s.getWonderBoard()
+                                        + " (" + s.getWonderSide() + ")"
+                                        + " | RingConfirmed=" + s.isRingConfirmed()
+                                        + " | Disconnected=" + s.isDisconnected()
+                        )
+                );
+            }
+
+            else if (line.equalsIgnoreCase("/ring")) {
+
+                if (peer.ringAssignment != null) {
+                    System.out.println(
+                            peer.ringAssignment.toSummaryString()
+                    );
+                }
+                else {
+                    System.out.println(
+                            "Ring derivation not complete yet."
+                    );
+                }
+            }
+
+            else if (line.equalsIgnoreCase("/hand")) {
+
+                if (peer.currentAge == 0) {
+
+                    System.out.println(
+                            "Age I has not been dealt yet."
+                    );
+                }
+                else {
+
+                    System.out.println(
+                            "=== PRIVATE HAND | AGE "
+                                    + peer.currentAge + " ==="
+                    );
+
+                    for (int i = 0;
+                         i < peer.currentHand.size();
+                         i++) {
+
+                        System.out.println(
+                                (i + 1) + ". "
+                                        + peer.currentHand.get(i)
+                        );
+                    }
+
+                    System.out.println(
+                            "These cards are local only; "
+                                    + "/hand does not send them to other peers."
+                    );
+                }
+            }
+
+            else if (line.equalsIgnoreCase("/draft start")) {
+                peer.startFirstDraftTurn();
+            }
+
+            else if (line.startsWith("/choose ")) {
+
+                String[] parts = line.split("\\s+");
+
+                if (parts.length != 3) {
+                    System.out.println("Usage: /choose <card number> <BUILD|WONDER_STAGE|DISCARD>");
+                } else {
+                    try {
+                        int cardNumber = Integer.parseInt(parts[1]);
+                        String action = parts[2].toUpperCase(Locale.ROOT);
+
+                        peer.chooseAndCommit(cardNumber, action);
+
+                    } catch (NumberFormatException e) {
+                        System.out.println("Card number must be a number.");
+                    }
+                }
+            }
+
+            else if (line.startsWith("/send ")) {
+
+                String[] parts = line.split(" ", 3);
+
+                if (parts.length == 3) {
+                    peer.sendDirectMessage(parts[1], parts[2]);
+                }
+                else {
+                    System.out.println(
+                            "Usage: /send <peerId> <message>"
+                    );
+                }
+            }
+
+            else if (line.startsWith("/group ")) {
+
+                peer.sendGroupMessage(line.substring(7));
+            }
+
+            else if (!line.isEmpty()) {
+
+                System.out.println(
+                        "Unknown command: " + line
+                );
+                System.out.println(
+                        "Available commands: /roster, /gamestate, /start, "
+                                + "/sessions, /ring, /hand, /send, "
+                                + "/group, /verbose on, /verbose off, /quit"
+                );
+            }
+        }
+
+        peer.stop();
+        sc.close();
+    }
+
+
+    private void broadcastCardCommit() {
+
+        if (transport == null || ringAssignment == null) {
+            System.out.println("[DRAFT] Game is not ready.");
+            return;
+        }
+
+        DraftManager.LocalSelection selection =
+                draftManager.getLocalSelection();
+
+        if (selection == null) {
+            System.out.println("[DRAFT] Select a card first.");
+            return;
+        }
+
+        int age = draftManager.getCurrentAge();
+        int turn = draftManager.getCurrentTurn();
+
+        String jsonPayload = String.format(
+                Locale.ROOT,
+                "{\"age\":%d,\"turn\":%d,\"commitment\":\"%s\"}",
+                age,
+                turn,
+                selection.getCommitment()
+        );
+
+        // Record this peer's own commitment locally.
+        boolean recorded = draftManager.recordCommit(
+                localManifestPeerId,
+                selection.getCommitment()
+        );
+
+        if (!recorded) {
+            System.out.println("[DRAFT] Could not record local commitment.");
+            return;
+        }
+
+        // Reliably send the commitment to every connected peer.
+        for (PeerSession session : sessionManager.getAllSessions()) {
+
+            if (session.isDisconnected()) {
+                continue;
+            }
+
+            try {
+                transport.sendReliableMessage(
+                        MessageType.CARD_COMMIT,
+                        jsonPayload,
+                        session.getAddress(),
+                        session.getPort()
+                );
+
+                System.out.println(
+                        "[CARD_COMMIT SENT] To Peer "
+                                + session.getManifestPeerId()
+                );
+
+            } catch (Exception e) {
+                System.out.println(
+                        "[CARD_COMMIT ERROR] Peer "
+                                + session.getManifestPeerId()
+                                + ": " + e.getMessage()
+                );
+            }
+        }
+
+        if (draftManager.allCommitsReceived()) {
+            System.out.println("[DRAFT] All player commitments have been received.");
+
+            if (draftManager.beginRevealPhase()) {
+                broadcastCardReveal();
+            }
+        }
+
+        System.out.println(
+                "[CARD_COMMIT] Your commitment has been broadcast."
+        );
+    }
+
+
+    private void handleCardCommit(Message msg, String senderKey) {
+
+        PeerSession session = sessionManager.getSession(senderKey);
+
+        if (session == null || session.isDisconnected()) {
+            System.out.println(
+                    "[CARD_COMMIT REJECTED] Unknown or disconnected peer: "
+                            + senderKey
+            );
+            return;
+        }
+
+        String payload = msg.getPayload();
+
+        Pattern pattern = Pattern.compile(
+                "\\{\"age\":(\\d+),\"turn\":(\\d+),\"commitment\":\"([0-9a-fA-F]{64})\"\\}"
+        );
+
+        Matcher matcher = pattern.matcher(payload);
+
+        if (!matcher.matches()) {
+            System.out.println(
+                    "[CARD_COMMIT REJECTED] Invalid payload from Peer "
+                            + senderKey
+            );
+            return;
+        }
+
+        int age = Integer.parseInt(matcher.group(1));
+        int turn = Integer.parseInt(matcher.group(2));
+        String commitment = matcher.group(3);
+
+        // Check whether this commitment arrived ahead of our local turn.
+        if (age == draftManager.getCurrentAge()
+                && turn == draftManager.getCurrentTurn() + 1
+                && draftManager.getPhase() == DraftManager.Phase.RESOLVED) {
+
+            deferredCardCommits.putIfAbsent(
+                    msg.getSenderPeerId(),
+                    msg
+            );
+
+            System.out.println(
+                    "[CARD_COMMIT DEFERRED] Peer " + senderKey
+                            + " | Waiting for HAND_PASS completion."
+            );
+
+            return;
+        }
+
+// Reject messages belonging to an incorrect turn.
+        if (age != draftManager.getCurrentAge()
+                || turn != draftManager.getCurrentTurn()) {
+
+            System.out.println(
+                    "[CARD_COMMIT REJECTED] Wrong Age/Turn from Peer "
+                            + senderKey
+            );
+
+            return;
+        }
+
+        boolean accepted = draftManager.recordCommit(
+                msg.getSenderPeerId(),
+                commitment
+        );
+
+        if (!accepted) {
+            System.out.println(
+                    "[CARD_COMMIT REJECTED] Duplicate or invalid commitment from Peer "
+                            + senderKey
+            );
+            return;
+        }
+
+        System.out.println(
+                "[CARD_COMMIT RECEIVED] Peer "
+                        + senderKey
+                        + " | Age " + age
+                        + " | Turn " + turn
+        );
+
+        if (draftManager.allCommitsReceived()) {
+
+            System.out.println(
+                    "[DRAFT] All player commitments have been received."
+            );
+
+            if (draftManager.beginRevealPhase()) {
+                broadcastCardReveal();
+            }
+        }
+    }
+
+
+    private void startFirstDraftTurn() {
+
+        if (ringAssignment == null || currentAge != 1) {
+            System.out.println("[DRAFT] Age I is not ready.");
+            return;
+        }
+
+        Set<Integer> activePeerIds = new HashSet<>();
+
+        // Include this peer.
+        activePeerIds.add(localManifestPeerId);
+
+        // Include all connected remote peers.
+        for (PeerSession session : sessionManager.getAllSessions()) {
+            if (!session.isDisconnected()) {
+                activePeerIds.add(session.getManifestPeerId());
+            }
+        }
+
+        draftManager.beginTurn(1, 1, activePeerIds);
+
+        System.out.println(
+                "[DRAFT READY] Age I, Turn 1 | Active players: "
+                        + activePeerIds.size()
+        );
+    }
+
+
+    private void chooseAndCommit(int cardNumber, String action) {
+
+        if (currentAge == 0 || draftManager.getPhase() != DraftManager.Phase.COMMIT) {
+            System.out.println("[DRAFT] No active commitment phase.");
+            return;
+        }
+
+        if (cardNumber < 1 || cardNumber > currentHand.size()) {
+            System.out.println("[DRAFT] Invalid card number.");
+            return;
+        }
+
+        String cardId = currentHand.get(cardNumber - 1);
+
+        // Validate BUILD affordability before committing.
+        if ("BUILD".equalsIgnoreCase(action)) {
+
+            Card card = cardDatabase.getCard(cardId, currentAge);
+
+            if (card == null) {
+                System.out.println(
+                        "[BUILD] Card not found in database."
+                );
+                return;
+            }
+
+            PlayerState playerState =
+                    gameManager.getOrCreatePlayerState(localManifestPeerId);
+
+            WonderBoard board =
+                    getWonderBoardForPeer(localManifestPeerId);
+
+            // Chained cards require no resources or coins.
+            boolean isFree = card.canChainFrom(
+                    playerState.getBuiltCards()
+            );
+
+            if (!isFree) {
+
+                Map<ResourceType, Integer> missingResources =
+                        gameManager.getMissingResourcesForBuild(
+                                localManifestPeerId,
+                                cardId,
+                                currentAge,
+                                board
+                        );
+
+                int totalTradeCost = 0;
+
+                int leftPeerId =
+                        ringAssignment.getLeftNeighborPeerId();
+
+                int rightPeerId =
+                        ringAssignment.getRightNeighborPeerId();
+
+                PlayerState leftState =
+                        getPlayerState(leftPeerId);
+
+                PlayerState rightState =
+                        getPlayerState(rightPeerId);
+
+                for (Map.Entry<ResourceType, Integer> entry
+                        : missingResources.entrySet()) {
+
+                    ResourceType resource = entry.getKey();
+                    int requiredQuantity = entry.getValue();
+
+                    int leftAvailable =
+                            leftState.getTradableResourceCount(
+                                    resource,
+                                    cardDatabase,
+                                    getWonderBoardForPeer(leftPeerId)
+                            );
+
+                    int rightAvailable =
+                            rightState.getTradableResourceCount(
+                                    resource,
+                                    cardDatabase,
+                                    getWonderBoardForPeer(rightPeerId)
+                            );
+
+                    int fromLeft = Math.min(
+                            requiredQuantity,
+                            leftAvailable
+                    );
+
+                    int remaining = requiredQuantity - fromLeft;
+
+                    int fromRight = Math.min(
+                            remaining,
+                            rightAvailable
+                    );
+
+                    remaining -= fromRight;
+
+                    if (remaining > 0) {
+                        System.out.println(
+                                "[BUILD] Cannot afford " + cardId
+                                        + ". Missing " + remaining
+                                        + " additional " + resource + "."
+                        );
+                        return;
+                    }
+
+                    totalTradeCost += fromLeft
+                            * getTradingPriceBetween(
+                            localManifestPeerId,
+                            leftPeerId,
+                            resource
+                    );
+
+                    totalTradeCost += fromRight
+                            * getTradingPriceBetween(
+                            localManifestPeerId,
+                            rightPeerId,
+                            resource
+                    );
+                }
+
+                int totalRequiredCoins =
+                        card.getCoinCost() + totalTradeCost;
+
+                if (playerState.getCoins() < totalRequiredCoins) {
+                    System.out.println(
+                            "[BUILD] Cannot afford " + cardId
+                                    + ". Required coins: " + totalRequiredCoins
+                                    + " | Available coins: " + playerState.getCoins()
+                    );
+                    return;
+                }
+            }
+        }
+
+        // Validate Wonder Stage affordability before committing.
+        if ("WONDER_STAGE".equalsIgnoreCase(action)) {
+
+            WonderBoard board = getWonderBoardForPeer(localManifestPeerId);
+
+            PlayerState playerState =
+                    gameManager.getOrCreatePlayerState(localManifestPeerId);
+
+            int nextStageIndex =
+                    playerState.getCompletedWonderStages() + 1;
+
+            WonderStage nextStage = null;
+
+            for (WonderStage stage : board.getStages()) {
+                if (stage.getStageIndex() == nextStageIndex) {
+                    nextStage = stage;
+                    break;
+                }
+            }
+
+            if (nextStage == null) {
+                System.out.println("[WONDER] No remaining Wonder Stages.");
+                return;
+            }
+
+            boolean affordable = playerState.canAffordResources(
+                    nextStage.getResourceCost(),
+                    cardDatabase,
+                    board
+            );
+
+            if (!affordable) {
+                System.out.println(
+                        "[WONDER] Cannot afford Wonder Stage "
+                                + nextStageIndex
+                );
+                System.out.println(
+                        "[DRAFT] Choose another action or card."
+                );
+                return;
+            }
+        }
+
+        try {
+            draftManager.selectCard(currentHand, cardId, action);
+
+            System.out.println("[DRAFT] Selected card: " + cardId);
+
+            broadcastCardCommit();
+
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            System.out.println("[DRAFT ERROR] " + e.getMessage());
+        }
+    }
+
+    private void broadcastCardReveal() {
+
+        DraftManager.LocalSelection selection =
+                draftManager.getLocalSelection();
+
+        if (selection == null) {
+            System.out.println("[REVEAL ERROR] Local selection is missing.");
+            return;
+        }
+
+        String action = selection.getAction();
+        String jsonPayload;
+
+        if ("BUILD".equals(action)) {
+            jsonPayload = String.format(
+                    Locale.ROOT,
+                    "{\"age\":%d,\"turn\":%d,\"action\":\"%s\",\"nonce\":\"%s\",\"card_id\":\"%s\"}",
+                    draftManager.getCurrentAge(),
+                    draftManager.getCurrentTurn(),
+                    action,
+                    selection.getNonce(),
+                    selection.getCardId().replace("\\", "\\\\").replace("\"", "\\\"")
+            );
+        } else {
+            jsonPayload = String.format(
+                    Locale.ROOT,
+                    "{\"age\":%d,\"turn\":%d,\"action\":\"%s\",\"nonce\":\"%s\"}",
+                    draftManager.getCurrentAge(),
+                    draftManager.getCurrentTurn(),
+                    action,
+                    selection.getNonce()
+            );
+        }
+        // Record this peer's own reveal locally.
+// The peer will not receive its own UDP broadcast.
+        boolean localRevealRecorded = draftManager.recordReveal(
+                localManifestPeerId,
+                new DraftManager.CardReveal(
+                        selection.getAction(),
+                        selection.getNonce(),
+                        "BUILD".equals(selection.getAction())
+                                ? selection.getCardId()
+                                : null
+                )
+        );
+
+        if (!localRevealRecorded) {
+            System.out.println("[REVEAL ERROR] Could not record local reveal.");
+            return;
+        }
+
+        System.out.println("[REVEAL] Local reveal recorded.");
+
+
+        for (PeerSession session : sessionManager.getAllSessions()) {
+
+            if (session.isDisconnected()) {
+                continue;
+            }
+
+            try {
+                transport.sendReliableMessage(
+                        MessageType.CARD_REVEAL,
+                        jsonPayload,
+                        session.getAddress(),
+                        session.getPort()
+                );
+
+                System.out.println(
+                        "[CARD_REVEAL SENT] To Peer "
+                                + session.getManifestPeerId()
+                );
+
+            } catch (Exception e) {
+                System.out.println(
+                        "[CARD_REVEAL ERROR] Peer "
+                                + session.getManifestPeerId()
+                                + ": " + e.getMessage()
+                );
+            }
+        }
+
+        System.out.println("[CARD_REVEAL] Your selection has been revealed.");
+    }
+
+
+    private void handleCardReveal(Message msg, String senderKey) {
+
+        PeerSession session = sessionManager.getSession(senderKey);
+
+        if (session == null || session.isDisconnected()) {
+            System.out.println("[REVEAL REJECTED] Unknown or disconnected peer.");
+            return;
+        }
+
+        String payload = msg.getPayload();
+
+        Pattern pattern = Pattern.compile(
+                "\\{\"age\":(\\d+),\"turn\":(\\d+),\"action\":\"(BUILD|WONDER_STAGE|DISCARD)\",\"nonce\":\"([0-9a-fA-F]{32})\"(?:,\"card_id\":\"((?:\\\\.|[^\"\\\\])*)\")?\\}"
+        );
+
+        Matcher matcher = pattern.matcher(payload);
+
+        if (!matcher.matches()) {
+            System.out.println("[REVEAL REJECTED] Invalid payload from Peer " + senderKey);
+            return;
+        }
+
+        int age = Integer.parseInt(matcher.group(1));
+        int turn = Integer.parseInt(matcher.group(2));
+        String action = matcher.group(3);
+        String nonce = matcher.group(4);
+        String cardId = matcher.group(5);
+
+        if (age != draftManager.getCurrentAge()
+                || turn != draftManager.getCurrentTurn()) {
+            System.out.println("[REVEAL REJECTED] Wrong Age/Turn from Peer " + senderKey);
+            return;
+        }
+
+        if ("BUILD".equals(action) && cardId == null) {
+            System.out.println("[REVEAL REJECTED] BUILD requires card_id.");
+            return;
+        }
+
+        if (!"BUILD".equals(action) && cardId != null) {
+            System.out.println("[REVEAL REJECTED] card_id must be omitted for this action.");
+            return;
+        }
+
+        String originalCommitment =
+                draftManager.getCommitment(msg.getSenderPeerId());
+
+        if (originalCommitment == null) {
+            System.out.println("[REVEAL REJECTED] No commitment found for Peer " + senderKey);
+            return;
+        }
+
+        // BUILD reveals disclose card_id, so the commitment can be verified.
+        if ("BUILD".equals(action)) {
+
+            String calculatedCommitment =
+                    DraftManager.computeCommitment(cardId, action, nonce);
+
+            if (!originalCommitment.equalsIgnoreCase(calculatedCommitment)) {
+                System.out.println(
+                        "[REVEAL REJECTED] Commitment verification failed for Peer "
+                                + senderKey
+                );
+                return;
+            }
+
+            System.out.println(
+                    "[REVEAL VERIFIED] Peer " + senderKey
+                            + " | BUILD | " + cardId
+            );
+
+        } else {
+            // The RFC intentionally hides card_id for these actions.
+            System.out.println(
+                    "[REVEAL RECEIVED] Peer " + senderKey
+                            + " | " + action
+                            + " | Commitment cannot be independently verified "
+                            + "without optional card_id disclosure."
+            );
+        }
+
+        boolean accepted = draftManager.recordReveal(
+                msg.getSenderPeerId(),
+                new DraftManager.CardReveal(action, nonce, cardId)
+        );
+
+        if (!accepted) {
+            System.out.println(
+                    "[REVEAL REJECTED] Duplicate or invalid reveal from Peer "
+                            + senderKey
+            );
+            return;
+        }
+
+        if (draftManager.allRevealsReceived()) {
+
+            System.out.println(
+                    "[DRAFT] All player reveals have been received."
+            );
+
+            draftManager.markResolved();
+
+            System.out.println(
+                    "[DRAFT] Age "
+                            + draftManager.getCurrentAge()
+                            + ", Turn "
+                            + draftManager.getCurrentTurn()
+                            + " — REVEAL phase complete."
+            );
+
+            DraftManager.LocalSelection selection =
+                    draftManager.getLocalSelection();
+
+            if (selection != null) {
+
+                switch (selection.getAction()) {
+
+                    case "BUILD":
+                        announceLocalBuild();
+                        break;
+
+                    case "WONDER_STAGE":
+                        announceLocalWonderStage();
+                        break;
+
+                    case "DISCARD":
+                        announceLocalDiscard();
+                        break;
+
+                    default:
+                        System.out.println(
+                                "[DRAFT] Unknown local action."
+                        );
+                        break;
+                }
+            }
+        }
+    }
+
+    private boolean validateLocalSelection() {
+
+        DraftManager.LocalSelection selection =
+                draftManager.getLocalSelection();
+
+        if (selection == null) {
+            System.out.println(
+                    "[DRAFT] No local selection found."
+            );
+            return false;
+        }
+
+        DraftManager.CardReveal reveal =
+                draftManager.getReveal(localManifestPeerId);
+
+        if (reveal == null) {
+            System.out.println(
+                    "[DRAFT] Local reveal not found."
+            );
+            return false;
+        }
+
+        if (!selection.getAction().equals(reveal.getAction())) {
+            System.out.println(
+                    "[DRAFT] Local action does not match its reveal."
+            );
+            return false;
+        }
+
+        if (!selection.getNonce().equals(reveal.getNonce())) {
+            System.out.println(
+                    "[DRAFT] Local nonce does not match its reveal."
+            );
+            return false;
+        }
+
+        if ("BUILD".equals(selection.getAction())
+                && !selection.getCardId().equals(reveal.getCardId())) {
+            System.out.println(
+                    "[DRAFT] Local card ID does not match its reveal."
+            );
+            return false;
+        }
+
+        return true;
+    }
+
+    private void removeSelectedCardFromHand() {
+
+        DraftManager.LocalSelection selection =
+                draftManager.getLocalSelection();
+
+        if (selection == null) {
+            System.out.println("[HAND] No local selection found.");
+            return;
+        }
+
+        String selectedCard = selection.getCardId();
+
+        if (!currentHand.remove(selectedCard)) {
+            System.out.println(
+                    "[HAND] Could not find selected card: " + selectedCard
+            );
+            return;
+        }
+
+        System.out.println(
+                "[HAND] Removed selected card: " + selectedCard
+                        + " | Remaining cards: " + currentHand.size()
+        );
+    }
+
+
+    private void announceLocalDiscard() {
+
+        if (!validateLocalSelection()) {
+            return;
+        }
+
+        DraftManager.LocalSelection selection =
+                draftManager.getLocalSelection();
+
+        if (!"DISCARD".equals(selection.getAction())) {
+            return;
+        }
+
+        int age = draftManager.getCurrentAge();
+        int turn = draftManager.getCurrentTurn();
+
+        // Apply the discard reward to the local player.
+        boolean success = gameManager.applyDiscard(localManifestPeerId);
+
+        if (!success) {
+            System.out.println(
+                    "[DRAFT] Could not apply local DISCARD."
+            );
+            return;
+        }
+
+        removeSelectedCardFromHand();
+
+        // Construct the RFC ACTION_ANNOUNCE payload.
+        String payload =
+                "{\"action\":\"DISCARD\","
+                        + "\"age\":" + age + ","
+                        + "\"turn\":" + turn
+                        + "}";
+
+        // Announce the action to the other peers.
+        broadcastActionAnnounce(payload);
+
+        System.out.println(
+                "[PUBLIC ACTION] You discarded a card"
+                        + " | Age " + age
+                        + " | Turn " + turn
+        );
+
+        processedActionAnnouncements.add(
+                localManifestPeerId + "-" + age + "-" + turn
+        );
+
+        trySendHandPass();
+    }
+
+
+    private void announceLocalWonderStage() {
+
+        if (!validateLocalSelection()) {
+            return;
+        }
+
+        DraftManager.LocalSelection selection =
+                draftManager.getLocalSelection();
+
+        if (!"WONDER_STAGE".equals(selection.getAction())) {
+            return;
+        }
+
+        int age = draftManager.getCurrentAge();
+        int turn = draftManager.getCurrentTurn();
+
+        PlayerState localState =
+                gameManager.getOrCreatePlayerState(localManifestPeerId);
+
+        int stageIndex =
+                localState.getCompletedWonderStages() + 1;
+
+        WonderBoard board =
+                getWonderBoardForPeer(localManifestPeerId);
+
+        boolean success = gameManager.applyWonderStage(
+                localManifestPeerId,
+                stageIndex,
+                board
+        );
+
+        if (!success) {
+            System.out.println(
+                    "[DRAFT] Could not complete your Wonder Stage."
+            );
+            return;
+        }
+
+        removeSelectedCardFromHand();
+
+        String payload =
+                "{\"action\":\"WONDER_STAGE\","
+                        + "\"age\":" + age + ","
+                        + "\"turn\":" + turn + ","
+                        + "\"stage_index\":" + stageIndex
+                        + "}";
+
+        broadcastActionAnnounce(payload);
+
+        System.out.println(
+                "[PUBLIC ACTION] You completed Wonder Stage "
+                        + stageIndex
+                        + " | Age " + age
+                        + " | Turn " + turn
+        );
+
+        processedActionAnnouncements.add(
+                localManifestPeerId + "-" + age + "-" + turn
+        );
+
+        removeSelectedCardFromHand();
+
+        trySendHandPass();
+    }
+
+
+    private void announceLocalBuild() {
+
+        if (!validateLocalSelection()) {
+            return;
+        }
+
+        DraftManager.LocalSelection selection =
+                draftManager.getLocalSelection();
+
+        if (!"BUILD".equals(selection.getAction())) {
+            return;
+        }
+
+        int age = draftManager.getCurrentAge();
+        int turn = draftManager.getCurrentTurn();
+
+        String cardId = selection.getCardId();
+
+        PlayerState localState =
+                gameManager.getOrCreatePlayerState(localManifestPeerId);
+
+        Card card = cardDatabase.getCard(cardId, age);
+
+        if (card == null) {
+            System.out.println("[DRAFT] Card not found.");
+            return;
+        }
+
+
+        Map<ResourceType, Integer> missingResources =
+                gameManager.getMissingResourcesForBuild(
+                        localManifestPeerId,
+                        cardId,
+                        age,
+                        getWonderBoardForPeer(localManifestPeerId)
+                );
+
+        if (!missingResources.isEmpty() && pendingBuild == null) {
+            pendingBuild = new PendingBuild(
+                    cardId,
+                    age,
+                    turn,
+                    missingResources
+            );
+
+            System.out.println("[BUILD] Missing resources for " + card.getName()
+                    + ": " + missingResources);
+
+            System.out.println("[BUILD] Waiting for resource trading before construction.");
+
+            requestResourcesForPendingBuild();
+            return;
+        }
+
+        if (pendingBuild != null
+                && (!pendingBuild.cardId.equals(cardId)
+                || pendingBuild.age != age
+                || pendingBuild.turn != turn)) {
+
+            System.out.println("[BUILD] Pending BUILD does not match current selection.");
+            return;
+        }
+
+        Map<ResourceType, Integer> purchasedResources =
+                new EnumMap<>(ResourceType.class);
+
+        if (pendingBuild != null) {
+            for (ResourcePurchase purchase : pendingBuild.purchases) {
+                purchasedResources.merge(
+                        purchase.resource,
+                        purchase.quantity,
+                        Integer::sum
+                );
+            }
+        }
+
+
+        boolean isFree = card.canChainFrom(localState.getBuiltCards());
+
+        int coinsPaid = isFree ? 0 : card.getCoinCost();
+
+        boolean success = gameManager.applyBuild(
+                localManifestPeerId,
+                cardId,
+                currentAge,
+                getWonderBoardForPeer(localManifestPeerId),
+                purchasedResources
+        );
+
+        if (!success) {
+            System.out.println(
+                    "[DRAFT] Could not build " + cardId
+            );
+            return;
+        }
+
+        removeSelectedCardFromHand();
+
+
+        StringBuilder resourcesJson = new StringBuilder();
+
+        if (pendingBuild != null) {
+            for (ResourcePurchase purchase : pendingBuild.purchases) {
+
+                int sellerSeat =
+                        ringAssignment.getSeatForPeer(purchase.sellerPeerId);
+
+                if (sellerSeat < 0) {
+                    System.out.println("[BUILD] Invalid seller seat.");
+                    return;
+                }
+
+                if (resourcesJson.length() > 0) {
+                    resourcesJson.append(",");
+                }
+
+                resourcesJson.append("{")
+                        .append("\"from_seat\":").append(sellerSeat).append(",")
+                        .append("\"resource\":\"").append(purchase.resource.name()).append("\",")
+                        .append("\"qty\":").append(purchase.quantity)
+                        .append("}");
+            }
+        }
+
+        String payload =
+                "{\"action\":\"BUILD\","
+                        + "\"age\":" + age + ","
+                        + "\"turn\":" + turn + ","
+                        + "\"card_id\":\"" + cardId + "\","
+                        + "\"cost_paid\":{"
+                        + "\"coins\":" + coinsPaid + ","
+                        + "\"resources_bought\":["
+                        + resourcesJson
+                        + "]"
+                        + "}"
+                        + "}";
+
+
+        broadcastActionAnnounce(payload);
+
+        System.out.println(
+                "[PUBLIC ACTION] You built " + cardId
+                        + " | Age " + age
+                        + " | Turn " + turn
+        );
+
+        processedActionAnnouncements.add(
+                localManifestPeerId + "-" + age + "-" + turn
+        );
+
+        trySendHandPass();
+
+        pendingBuild = null;
+        currentBuildPurchases.clear();
+    }
+
+
+    private PlayerState getPlayerState(int peerId) {
+        return gameManager.getOrCreatePlayerState(peerId);
+    }
+
+    private PlayerState getLeftNeighborState() {
+
+        if (ringAssignment == null) {
+            return null;
+        }
+
+        int leftPeerId = ringAssignment.getLeftNeighborPeerId();
+
+        return getPlayerState(leftPeerId);
+    }
+
+    private PlayerState getRightNeighborState() {
+
+        if (ringAssignment == null) {
+            return null;
+        }
+
+        int rightPeerId = ringAssignment.getRightNeighborPeerId();
+
+        return getPlayerState(rightPeerId);
+    }
+
+    private int getHandPassTargetPeerId() {
+
+        if (ringAssignment == null) {
+            throw new IllegalStateException(
+                    "Ring assignment is not ready."
+            );
+        }
+
+        if (currentAge == 1 || currentAge == 3) {
+            return ringAssignment.getLeftNeighborPeerId();
+        }
+
+        if (currentAge == 2) {
+            return ringAssignment.getRightNeighborPeerId();
+        }
+
+        throw new IllegalStateException(
+                "Invalid Age for HAND_PASS: " + currentAge
+        );
+    }
+
+    private WonderBoard getWonderBoardForPeer(int peerId) {
+
+        if (ringAssignment == null) {
+            return null;
+        }
+
+        RingAssignment.WonderAssignment assignment =
+                ringAssignment.getWonderForPeer(peerId);
+
+        if (assignment == null) {
+            return null;
+        }
+
+        return cardDatabase.getWonderBoard(
+                assignment.boardName(),
+                assignment.side()
+        );
+    }
+
+    private final Map<Integer, ResourceRequest> pendingResourceRequests =
+            new ConcurrentHashMap<>();
+
+    private final Map<Integer, ResourceOfferData> pendingResourceOffers =
+            new HashMap<>();
+
+    private final Map<Integer, ResourceOfferData> outgoingResourceOffers =
+            new HashMap<>();
+
+    private static class ResourceRequest {
+        private final ResourceType resource;
+        private final int quantity;
+
+        private int retryCount = 0;
+        private ScheduledFuture<?> timeoutTask;
+
+        private ResourceRequest(ResourceType resource, int quantity) {
+            this.resource = resource;
+            this.quantity = quantity;
+        }
+    }
+
+    private static class ResourceOfferData {
+        private final ResourceType resource;
+        private final int quantity;
+        private final int basePrice;
+
+        private ResourceOfferData(
+                ResourceType resource,
+                int quantity,
+                int basePrice) {
+
+            this.resource = resource;
+            this.quantity = quantity;
+            this.basePrice = basePrice;
+        }
+    }
+
+    private static class ResourcePurchase {
+        private final int sellerPeerId;
+        private final ResourceType resource;
+        private final int quantity;
+
+        private ResourcePurchase(
+                int sellerPeerId,
+                ResourceType resource,
+                int quantity) {
+
+            this.sellerPeerId = sellerPeerId;
+            this.resource = resource;
+            this.quantity = quantity;
+        }
+    }
+
+    private static class TradeSettlement {
+        private final int buyerPeerId;
+        private final int sellerPeerId;
+        private final int coins;
+
+        private TradeSettlement(
+                int buyerPeerId,
+                int sellerPeerId,
+                int coins) {
+
+            this.buyerPeerId = buyerPeerId;
+            this.sellerPeerId = sellerPeerId;
+            this.coins = coins;
+        }
+    }
+
+    private static class PendingBuild {
+        private final String cardId;
+        private final int age;
+        private final int turn;
+
+        private final Map<ResourceType, Integer> missingResources;
+        private final List<ResourcePurchase> purchases = new ArrayList<>();
+        private final Set<Integer> waitingForSellers = new HashSet<>();
+        private final Set<Integer> attemptedSellers = new HashSet<>();
+
+        private PendingBuild(
+                String cardId,
+                int age,
+                int turn,
+                Map<ResourceType, Integer> missingResources) {
+
+            this.cardId = cardId;
+            this.age = age;
+            this.turn = turn;
+
+            this.missingResources = new EnumMap<>(ResourceType.class);
+            this.missingResources.putAll(missingResources);
+        }
+    }
+
+
+    private void handleResourceOffer(Message msg, String senderKey) {
+
+        int sellerPeerId = msg.getSenderPeerId();
+
+        PeerSession session = sessionManager.getSession(senderKey);
+
+        if (session == null || session.isDisconnected()) {
+            System.out.println(
+                    "[TRADE] Offer from unknown or disconnected peer."
+            );
+            return;
+        }
+
+        ResourceRequest request =
+                pendingResourceRequests.get(sellerPeerId);
+
+        if (request == null) {
+            System.out.println(
+                    "[TRADE] Unsolicited offer from Peer " + sellerPeerId
+            );
+            return;
+        }
+
+        Pattern pattern = Pattern.compile(
+                "\\{\"resource\":\"([A-Z]+)\",\"qty_available\":(\\d+),\"price_per_unit\":(\\d+)\\}"
+        );
+
+        Matcher matcher = pattern.matcher(msg.getPayload());
+
+        if (!matcher.matches()) {
+            System.out.println(
+                    "[TRADE] Invalid RESOURCE_OFFER payload."
+            );
+            return;
+        }
+
+
+        ResourceType offeredResource;
+
+        try {
+            offeredResource = ResourceType.valueOf(matcher.group(1));
+        } catch (IllegalArgumentException e) {
+            System.out.println(
+                    "[TRADE] Unknown resource in offer."
+            );
+            return;
+        }
+
+        int offeredQuantity =
+                Integer.parseInt(matcher.group(2));
+
+        int basePrice =
+                Integer.parseInt(matcher.group(3));
+
+        // Verify that the offered resource matches the request.
+        if (offeredResource != request.resource) {
+            System.out.println(
+                    "[TRADE] Offer rejected: wrong resource."
+            );
+            return;
+        }
+
+        // The seller cannot offer more than requested.
+        if (offeredQuantity > request.quantity) {
+            System.out.println(
+                    "[TRADE] Offer rejected: excessive quantity."
+            );
+            return;
+        }
+
+        if (basePrice < 0) {
+            System.out.println(
+                    "[TRADE] Offer rejected: invalid price."
+            );
+            return;
+        }
+
+
+        // Handle an offer with no available resources.
+        if (offeredQuantity <= 0) {
+
+            System.out.println(
+                    "[TRADE] Peer " + sellerPeerId
+                            + " has no available " + offeredResource + "."
+            );
+
+            pendingResourceRequests.remove(sellerPeerId);
+
+            if (pendingBuild != null) {
+                pendingBuild.waitingForSellers.remove(sellerPeerId);
+
+                // Try the other neighbor for the missing resource.
+                requestResourcesForPendingBuild();
+            }
+
+            return;
+        }
+
+        // Verify the seller quoted the correct price based on
+        // the buyer's applicable trading discounts.
+        int expectedPrice = getPriceForBuyer(
+                localManifestPeerId,
+                offeredResource
+        );
+
+        if (request.timeoutTask != null) {
+            request.timeoutTask.cancel(false);
+        }
+
+        if (basePrice != expectedPrice) {
+            System.out.println(
+                    "[TRADE] Offer rejected: incorrect price."
+                            + " Expected " + expectedPrice
+                            + " but received " + basePrice
+            );
+            return;
+        }
+
+        int pricePerUnit = expectedPrice;
+        int totalCost = pricePerUnit * offeredQuantity;
+
+        PlayerState buyerState =
+                getPlayerState(localManifestPeerId);
+
+        if (buyerState == null) {
+            System.out.println(
+                    "[TRADE] Buyer state is unavailable."
+            );
+            return;
+        }
+
+        if (buyerState.getCoins() < totalCost) {
+            System.out.println(
+                    "[TRADE] Cannot afford this offer."
+            );
+            return;
+        }
+
+        System.out.println("[RESOURCE OFFER RECEIVED]");
+        System.out.println("Seller: Peer " + sellerPeerId);
+        System.out.println("Resource: " + offeredResource);
+        System.out.println("Available: " + offeredQuantity);
+        System.out.println("Requested: " + request.quantity);
+        System.out.println("Price per unit: " + pricePerUnit);
+        System.out.println("Total cost: " + totalCost);
+
+        // Save the offer before completing the purchase.
+        ResourceOfferData offer = new ResourceOfferData(
+                offeredResource,
+                offeredQuantity,
+                pricePerUnit
+        );
+
+        pendingResourceOffers.put(sellerPeerId, offer);
+
+        // Prepare the RESOURCE_BUY message.
+        String purchasePayload = String.format(
+                Locale.ROOT,
+                "{\"resource\":\"%s\",\"qty\":%d,\"coins\":%d}",
+                offeredResource.name(),
+                offeredQuantity,
+                totalCost
+        );
+
+        // Deduct the buyer's local coin balance.
+        if (!buyerState.spendCoins(totalCost)) {
+            System.out.println(
+                    "[TRADE] Could not deduct purchase payment."
+            );
+
+            pendingResourceOffers.remove(sellerPeerId);
+            return;
+        }
+
+        // Update the buyer's local copy of the seller's balance.
+        PlayerState sellerState =
+                getPlayerState(sellerPeerId);
+
+        sellerState.addCoins(totalCost);
+
+        // Send the purchase to the seller.
+        boolean sent = sendToPeer(
+                sellerPeerId,
+                MessageType.RESOURCE_BUY,
+                purchasePayload
+        );
+
+        if (!sent) {
+
+            // Roll back both local balance changes if sending fails.
+            buyerState.addCoins(totalCost);
+            sellerState.spendCoins(totalCost);
+
+            pendingResourceOffers.remove(sellerPeerId);
+            pendingResourceRequests.remove(sellerPeerId);
+
+            System.out.println(
+                    "[TRADE] Purchase could not be sent."
+            );
+            return;
+        }
+
+        // Update the pending build's missing resources.
+        if (pendingBuild != null) {
+
+            int remaining =
+                    pendingBuild.missingResources.getOrDefault(
+                            offeredResource,
+                            0
+                    );
+
+            int updatedRemaining =
+                    Math.max(0, remaining - offeredQuantity);
+
+            if (updatedRemaining == 0) {
+                pendingBuild.missingResources.remove(
+                        offeredResource
+                );
+            } else {
+                pendingBuild.missingResources.put(
+                        offeredResource,
+                        updatedRemaining
+                );
+            }
+
+            pendingBuild.purchases.add(
+                    new ResourcePurchase(
+                            sellerPeerId,
+                            offeredResource,
+                            offeredQuantity
+                    )
+            );
+
+            pendingBuild.waitingForSellers.remove(sellerPeerId);
+        }
+
+        currentBuildPurchases.add(
+                new ResourcePurchase(
+                        sellerPeerId,
+                        offeredResource,
+                        offeredQuantity
+                )
+        );
+
+        pendingResourceRequests.remove(sellerPeerId);
+
+        // Continue the build if all missing resources are covered.
+        if (pendingBuild != null) {
+
+            if (pendingBuild.missingResources.isEmpty()) {
+
+                System.out.println(
+                        "[TRADE] All required resources have been purchased."
+                );
+
+                System.out.println(
+                        "[TRADE] Continuing BUILD: " + pendingBuild.cardId
+                );
+
+                announceLocalBuild();
+
+            } else {
+
+                System.out.println(
+                        "[TRADE] Remaining resources: "
+                                + pendingBuild.missingResources
+                );
+
+                requestResourcesForPendingBuild();
+            }
+        }
+
+        System.out.println(
+                "[RESOURCE BUY SENT] Bought "
+                        + offeredQuantity + " " + offeredResource
+                        + " from Peer " + sellerPeerId
+                        + " for " + totalCost + " coins."
+        );
+    }
+
+
+
+
+    private void handleResourceBuy(Message msg, String senderKey) {
+
+        int buyerPeerId = msg.getSenderPeerId();
+
+        PeerSession session = sessionManager.getSession(senderKey);
+
+        if (session == null || session.isDisconnected()) {
+            System.out.println(
+                    "[TRADE] Purchase from unknown or disconnected peer."
+            );
+            return;
+        }
+
+        ResourceOfferData offer =
+                outgoingResourceOffers.get(buyerPeerId);
+
+        if (offer == null) {
+            System.out.println(
+                    "[TRADE] No outstanding offer for this buyer."
+            );
+            return;
+        }
+
+        Pattern pattern = Pattern.compile(
+                "\\{\"resource\":\"([A-Z]+)\",\"qty\":(\\d+),\"coins\":(\\d+)\\}"
+        );
+
+        Matcher matcher = pattern.matcher(msg.getPayload());
+
+        if (!matcher.matches()) {
+            System.out.println(
+                    "[TRADE] Invalid RESOURCE_BUY payload."
+            );
+            return;
+        }
+
+        ResourceType resource;
+
+        try {
+            resource = ResourceType.valueOf(matcher.group(1));
+        } catch (IllegalArgumentException e) {
+            System.out.println(
+                    "[TRADE] Unknown purchased resource."
+            );
+            return;
+        }
+
+        int quantity = Integer.parseInt(matcher.group(2));
+        int coins = Integer.parseInt(matcher.group(3));
+
+        // The purchase must exactly match the outstanding offer.
+        if (resource != offer.resource
+                || quantity <= 0
+                || quantity != offer.quantity) {
+
+            System.out.println(
+                    "[TRADE] Purchase does not match the offer."
+            );
+            return;
+        }
+
+        if (coins < 0) {
+            System.out.println(
+                    "[TRADE] Invalid payment amount."
+            );
+            return;
+        }
+
+        PlayerState buyerState =
+                getPlayerState(buyerPeerId);
+
+        PlayerState sellerState =
+                gameManager.getOrCreatePlayerState(localManifestPeerId);
+
+        if (buyerState == null) {
+            System.out.println(
+                    "[TRADE] Buyer state is unavailable."
+            );
+            return;
+        }
+
+        // Calculate the correct price using the buyer's discounts.
+        int expectedPrice = getPriceForBuyer(
+                buyerPeerId,
+                resource
+        );
+
+        int expectedCoins = expectedPrice * quantity;
+
+        if (coins != expectedCoins) {
+            System.out.println(
+                    "[TRADE] Incorrect payment amount."
+                            + " Expected " + expectedCoins
+                            + " but received " + coins
+            );
+            return;
+        }
+
+        // Verify that the buyer can afford the purchase.
+        if (buyerState.getCoins() < coins) {
+            System.out.println(
+                    "[TRADE] Buyer cannot afford the purchase."
+            );
+            return;
+        }
+
+        // Transfer the coins in this peer's local game state.
+        if (!buyerState.spendCoins(coins)) {
+            System.out.println(
+                    "[TRADE] Coin transfer failed."
+            );
+            return;
+        }
+
+        sellerState.addCoins(coins);
+
+        // Remove the completed offer so it cannot be reused.
+        outgoingResourceOffers.remove(buyerPeerId);
+
+        System.out.println(
+                "[RESOURCE PURCHASE COMPLETE] Peer " + buyerPeerId
+                        + " bought " + quantity + " " + resource
+                        + " from you for " + coins + " coins."
+        );
+    }
+
+
+
+    private void broadcastActionAnnounce(String jsonPayload) {
+
+        // Send the action to every connected peer.
+        for (PeerSession session : sessionManager.getAllSessions()) {
+
+            if (session.isDisconnected()) {
+                continue;
+            }
+
+            try {
+                transport.sendReliableMessage(
+                        MessageType.ACTION_ANNOUNCE,
+                        jsonPayload,
+                        session.getAddress(),
+                        session.getPort()
+                );
+
+            } catch (Exception e) {
+                System.out.println(
+                        "[ACTION ANNOUNCE ERROR] Peer "
+                                + session.getManifestPeerId()
+                                + ": " + e.getMessage()
+                );
+            }
+        }
+    }
+
+
+    private void requestResourcesForPendingBuild() {
+
+        if (pendingBuild == null || ringAssignment == null) {
+            return;
+        }
+
+        if (pendingBuild.missingResources.isEmpty()) {
+            return;
+        }
+
+        List<Integer> ring = ringAssignment.getRingOrder();
+        int seat = ringAssignment.getSeatForPeer(localManifestPeerId);
+
+        if (seat < 0 || ring.isEmpty()) {
+            System.out.println(
+                    "[TRADE] Unable to determine neighboring players."
+            );
+            return;
+        }
+
+        // Determine the two immediate neighbors.
+        int leftNeighborId = ring.get(
+                (seat - 1 + ring.size()) % ring.size()
+        );
+
+        int rightNeighborId = ring.get(
+                (seat + 1) % ring.size()
+        );
+
+        // Find the next neighbor that has not already been contacted.
+        int targetPeerId = -1;
+
+        if (!pendingBuild.attemptedSellers.contains(leftNeighborId)
+                && !pendingResourceRequests.containsKey(leftNeighborId)) {
+
+            targetPeerId = leftNeighborId;
+
+        } else if (!pendingBuild.attemptedSellers.contains(rightNeighborId)
+                && !pendingResourceRequests.containsKey(rightNeighborId)) {
+
+            targetPeerId = rightNeighborId;
+        }
+
+        if (targetPeerId == -1) {
+
+            System.out.println(
+                    "[TRADE] Both neighbors have been checked."
+            );
+
+            System.out.println(
+                    "[TRADE] No neighbor can provide the required resources."
+            );
+
+            announceBuildFallbackDiscard();
+            return;
+        }
+
+        // Select the first resource still missing.
+        Map.Entry<ResourceType, Integer> missing =
+                pendingBuild.missingResources.entrySet()
+                        .iterator()
+                        .next();
+
+        ResourceType resource = missing.getKey();
+        int quantity = missing.getValue();
+
+        String payload = String.format(
+                Locale.ROOT,
+                "{\"resource\":\"%s\",\"qty\":%d}",
+                resource.name(),
+                quantity
+        );
+
+        // Record the request before sending.
+        pendingResourceRequests.put(
+                targetPeerId,
+                new ResourceRequest(resource, quantity)
+        );
+
+        pendingBuild.waitingForSellers.add(targetPeerId);
+        pendingBuild.attemptedSellers.add(targetPeerId);
+
+        boolean sent = sendToPeer(
+                targetPeerId,
+                MessageType.RESOURCE_QUERY,
+                payload
+        );
+
+        if (!sent) {
+
+            pendingResourceRequests.remove(targetPeerId);
+            pendingBuild.waitingForSellers.remove(targetPeerId);
+
+            System.out.println(
+                    "[TRADE] Could not contact Peer " + targetPeerId
+            );
+
+            // Try the other neighbor.
+            requestResourcesForPendingBuild();
+            return;
+        }
+
+        scheduleResourceRequestTimeout(targetPeerId);
+
+        System.out.println(
+                "[TRADE] Requested " + quantity + " " + resource
+                        + " from Peer " + targetPeerId
+        );
+    }
+
+
+    private void sendHandPass() {
+
+        if (localHandPassSent) {
+            System.out.println("[HAND_PASS] Your hand has already been sent.");
+            return;
+        }
+
+        if (draftManager.getPhase() != DraftManager.Phase.RESOLVED) {
+            System.out.println("[HAND_PASS] Draft has not been resolved.");
+            return;
+        }
+
+        int targetPeerId = getHandPassTargetPeerId();
+
+        // Turn 6: the remaining card is silently discarded.
+        List<String> cardsToPass;
+
+        if (draftManager.getCurrentTurn() == 6) {
+            cardsToPass = new ArrayList<>();
+        } else {
+            cardsToPass = new ArrayList<>(currentHand);
+        }
+
+        StringBuilder json = new StringBuilder();
+        json.append("{\"age\":")
+                .append(currentAge)
+                .append(",\"turn\":")
+                .append(draftManager.getCurrentTurn())
+                .append(",\"cards\":[");
+
+        for (int i = 0; i < cardsToPass.size(); i++) {
+            if (i > 0) {
+                json.append(",");
+            }
+
+            String card = cardsToPass.get(i)
+                    .replace("\\", "\\\\")
+                    .replace("\"", "\\\"");
+
+            json.append("\"").append(card).append("\"");
+        }
+
+        json.append("]}");
+
+        boolean sent = sendToPeer(
+                targetPeerId,
+                MessageType.HAND_PASS,
+                json.toString()
+        );
+
+        if (sent) {
+            localHandPassSent = true;
+            tryCompleteHandPass();
+
+            System.out.println(
+                    "[HAND_PASS SENT] Remaining cards sent to Peer "
+                            + targetPeerId
+                            + " | Cards: " + cardsToPass.size()
+            );
+        }
+    }
+
+    private boolean allActionsAnnouncedForCurrentTurn() {
+
+        int age = draftManager.getCurrentAge();
+        int turn = draftManager.getCurrentTurn();
+
+        for (int peerId : draftManager.getActivePeers()) {
+
+            String key = peerId + "-" + age + "-" + turn;
+
+            if (!processedActionAnnouncements.contains(key)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private void trySendHandPass() {
+
+        if (draftManager.getPhase() != DraftManager.Phase.RESOLVED) {
+            return;
+        }
+
+        if (!allActionsAnnouncedForCurrentTurn()) {
+            return;
+        }
+
+        if (!localHandPassSent) {
+            sendHandPass();
+        }
+    }
+
+    private void tryCompleteHandPass() {
+
+        if (!localHandPassSent) {
+            return;
+        }
+
+        int age = draftManager.getCurrentAge();
+        int turn = draftManager.getCurrentTurn();
+
+        // We receive from the neighbor opposite our passing direction.
+        int expectedSender;
+
+        if (age == 1 || age == 3) {
+            expectedSender = ringAssignment.getRightNeighborPeerId();
+        } else if (age == 2) {
+            expectedSender = ringAssignment.getLeftNeighborPeerId();
+        } else {
+            return;
+        }
+
+        if (!receivedHandPasses.contains(expectedSender)) {
+            return;
+        }
+
+        System.out.println(
+                "[HAND_PASS COMPLETE] Age " + age + ", Turn " + turn
+        );
+
+        if (turn == 6) {
+            // The final remaining card is silently discarded.
+            currentHand = new ArrayList<>();
+            System.out.println("[AGE COMPLETE] Age " + age + " draft finished.");
+            return;
+        }
+
+        // Replace the old hand with the received hand.
+        currentHand = new ArrayList<>(incomingHand);
+
+        // Preserve the active players for the next turn.
+        Set<Integer> activePeers = draftManager.getActivePeers();
+
+        // Reset hand-pass tracking.
+        receivedHandPasses.clear();
+        incomingHand = new ArrayList<>();
+        localHandPassSent = false;
+
+        // Start the next draft turn.
+        draftManager.beginTurn(age, turn + 1, activePeers);
+
+        // Process commitments that arrived before this peer was ready.
+        if (!deferredCardCommits.isEmpty()) {
+
+            Map<Integer, Message> readyCommits =
+                    new HashMap<>(deferredCardCommits);
+
+            deferredCardCommits.clear();
+
+            for (Map.Entry<Integer, Message> entry :
+                    readyCommits.entrySet()) {
+
+                int peerId = entry.getKey();
+                Message deferredMessage = entry.getValue();
+
+                System.out.println(
+                        "[CARD_COMMIT] Processing deferred commitment from Peer "
+                                + peerId
+                );
+
+                handleCardCommit(
+                        deferredMessage,
+                        String.valueOf(peerId)
+                );
+            }
+        }
+
+        System.out.println(
+                "[NEXT TURN] Age " + age
+                        + ", Turn " + (turn + 1)
+                        + " | Cards in hand: " + currentHand.size()
+        );
+    }
+
+    private void applyLocalBuild(String cardId) {
+        boolean success = gameManager.applyBuild(
+                localManifestPeerId,
+                cardId,
+                currentAge,
+                getWonderBoardForPeer(localManifestPeerId)
+        );
+
+        if (!success) {
+            System.out.println(
+                    "[GAME] Failed to apply your BUILD action."
+            );
+        }
+    }
+
+    private void displayGameState() {
+
+        System.out.println("\n========== GAME STATE ==========");
+
+        for (PlayerState player :
+                gameManager.getAllPlayerStates().values()) {
+
+            System.out.println(
+                    "Peer ID: " + player.getPeerId()
+            );
+
+            System.out.println(
+                    "Coins: " + player.getCoins()
+            );
+
+            System.out.println(
+                    "Built Cards: " + player.getBuiltCards()
+            );
+
+            System.out.println(
+                    "Wonder Stages: "
+                            + player.getCompletedWonderStages()
+            );
+
+            System.out.println("--------------------------------");
+        }
+    }
+
+    private int getPriceForBuyer(
+            int buyerPeerId,
+            ResourceType resource) {
+
+        if (ringAssignment == null) {
+            throw new IllegalStateException(
+                    "Ring assignment is not ready."
+            );
+        }
+
+        List<Integer> ring = ringAssignment.getRingOrder();
+
+        int buyerSeat = ringAssignment.getSeatForPeer(buyerPeerId);
+
+        if (buyerSeat < 0) {
+            throw new IllegalArgumentException(
+                    "Buyer is not in the seating ring."
+            );
+        }
+
+        int playerCount = ring.size();
+
+        int buyerLeftPeerId =
+                ring.get((buyerSeat - 1 + playerCount) % playerCount);
+
+        int buyerRightPeerId =
+                ring.get((buyerSeat + 1) % playerCount);
+
+        PlayerState buyerState = getPlayerState(buyerPeerId);
+
+        return buyerState.getTradingPrice(
+                resource,
+                localManifestPeerId,
+                buyerLeftPeerId,
+                buyerRightPeerId,
+                getWonderBoardForPeer(buyerPeerId)
+        );
+    }
+
+    private int getTradingPriceBetween(
+            int buyerPeerId,
+            int sellerPeerId,
+            ResourceType resource) {
+
+        if (ringAssignment == null) {
+            throw new IllegalStateException(
+                    "Ring assignment is not ready."
+            );
+        }
+
+        List<Integer> ring = ringAssignment.getRingOrder();
+
+        int buyerSeat = ringAssignment.getSeatForPeer(buyerPeerId);
+
+        if (buyerSeat < 0) {
+            throw new IllegalArgumentException(
+                    "Buyer is not in the seating ring."
+            );
+        }
+
+        int playerCount = ring.size();
+
+        int leftNeighborId =
+                ring.get((buyerSeat - 1 + playerCount) % playerCount);
+
+        int rightNeighborId =
+                ring.get((buyerSeat + 1) % playerCount);
+
+        PlayerState buyerState = getPlayerState(buyerPeerId);
+
+        return buyerState.getTradingPrice(
+                resource,
+                sellerPeerId,
+                leftNeighborId,
+                rightNeighborId,
+                getWonderBoardForPeer(buyerPeerId)
+        );
+    }
+
+
+    private List<TradeSettlement> validateTradeSettlements(
+            String resourcesJson,
+            int buyerPeerId) {
+
+        List<TradeSettlement> settlements = new ArrayList<>();
+
+        if (resourcesJson == null || resourcesJson.isBlank()) {
+            return settlements;
+        }
+
+        Pattern purchasePattern = Pattern.compile(
+                "\\{\\s*\"from_seat\"\\s*:\\s*(\\d+)"
+                        + "\\s*,\\s*\"resource\"\\s*:\\s*\"([A-Z]+)\""
+                        + "\\s*,\\s*\"qty\"\\s*:\\s*(\\d+)\\s*\\}"
+        );
+
+        Matcher matcher = purchasePattern.matcher(resourcesJson);
+
+        int playerCount = ringAssignment.getRingOrder().size();
+
+        while (matcher.find()) {
+
+            int sellerSeat = Integer.parseInt(matcher.group(1));
+            ResourceType resource;
+
+            try {
+                resource = ResourceType.valueOf(matcher.group(2));
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException(
+                        "Unknown resource in trade announcement."
+                );
+            }
+
+            int quantity = Integer.parseInt(matcher.group(3));
+
+            if (sellerSeat < 0 || sellerSeat >= playerCount || quantity <= 0) {
+                throw new IllegalArgumentException(
+                        "Invalid seller seat or purchase quantity."
+                );
+            }
+
+            int sellerPeerId =
+                    ringAssignment.getRingOrder().get(sellerSeat);
+
+            if (sellerPeerId == buyerPeerId) {
+                throw new IllegalArgumentException(
+                        "A player cannot purchase resources from themselves."
+                );
+            }
+
+            int buyerSeat = ringAssignment.getSeatForPeer(buyerPeerId);
+
+            int leftNeighbor = ringAssignment.getRingOrder().get(
+                    (buyerSeat - 1 + playerCount) % playerCount
+            );
+
+            int rightNeighbor = ringAssignment.getRingOrder().get(
+                    (buyerSeat + 1) % playerCount
+            );
+
+            if (sellerPeerId != leftNeighbor
+                    && sellerPeerId != rightNeighbor) {
+                throw new IllegalArgumentException(
+                        "Seller is not an immediate neighbor."
+                );
+            }
+
+            int pricePerUnit = getTradingPriceBetween(
+                    buyerPeerId,
+                    sellerPeerId,
+                    resource
+            );
+
+            int totalCoins = pricePerUnit * quantity;
+
+            settlements.add(
+                    new TradeSettlement(
+                            buyerPeerId,
+                            sellerPeerId,
+                            totalCoins
+                    )
+            );
+        }
+
+        return settlements;
+    }
+
+
+    private void announceBuildFallbackDiscard() {
+
+        if (!validateLocalSelection()) {
+            return;
+        }
+
+        DraftManager.LocalSelection selection =
+                draftManager.getLocalSelection();
+
+        // This fallback is only valid for a committed BUILD.
+        if (!"BUILD".equals(selection.getAction())) {
+            return;
+        }
+
+        int age = draftManager.getCurrentAge();
+        int turn = draftManager.getCurrentTurn();
+
+        String cardId = selection.getCardId();
+        String nonce = selection.getNonce();
+
+        // Award the normal 3-coin discard reward.
+        boolean success = gameManager.applyDiscard(localManifestPeerId);
+
+        if (!success) {
+            System.out.println(
+                    "[BUILD FALLBACK] Could not apply DISCARD."
+            );
+            return;
+        }
+
+        // Remove the originally committed card from the hand.
+        removeSelectedCardFromHand();
+
+        // Include the original card and nonce for optional verification.
+        String escapedCardId = cardId
+                .replace("\\", "\\\\")
+                .replace("\"", "\\\"");
+
+        String escapedNonce = nonce
+                .replace("\\", "\\\\")
+                .replace("\"", "\\\"");
+
+        String payload =
+                "{\"action\":\"DISCARD\","
+                        + "\"age\":" + age + ","
+                        + "\"turn\":" + turn + ","
+                        + "\"card_id\":\"" + escapedCardId + "\","
+                        + "\"nonce\":\"" + escapedNonce + "\""
+                        + "}";
+
+        broadcastActionAnnounce(payload);
+
+        System.out.println(
+                "[BUILD FALLBACK] Resource trading failed."
+                        + " You discarded " + cardId
+                        + " and gained 3 coins."
+        );
+
+        processedActionAnnouncements.add(
+                localManifestPeerId + "-" + age + "-" + turn
+        );
+
+        // Clear the unfinished build.
+        pendingBuild = null;
+        pendingResourceRequests.clear();
+        pendingResourceOffers.clear();
+        currentBuildPurchases.clear();
+
+        trySendHandPass();
+    }
+
+    private void scheduleResourceRequestTimeout(int targetPeerId) {
+
+        ResourceRequest request =
+                pendingResourceRequests.get(targetPeerId);
+
+        if (request == null) {
+            return;
+        }
+
+        // Cancel any previous timer for this request.
+        if (request.timeoutTask != null) {
+            request.timeoutTask.cancel(false);
+        }
+
+        request.timeoutTask = tradeTimeoutExecutor.schedule(() -> {
+
+            // Atomically claim this request for timeout handling.
+            // If another thread already removed it, stop.
+            if (pendingResourceRequests.get(targetPeerId) != request) {
+                return;
+            }
+
+            if (request.retryCount < 1) {
+
+                request.retryCount++;
+
+                String payload = String.format(
+                        Locale.ROOT,
+                        "{\"resource\":\"%s\",\"qty\":%d}",
+                        request.resource.name(),
+                        request.quantity
+                );
+
+                System.out.println(
+                        "[TRADE] No response from Peer " + targetPeerId
+                                + ". Retrying RESOURCE_QUERY."
+                );
+
+                boolean sent = sendToPeer(
+                        targetPeerId,
+                        MessageType.RESOURCE_QUERY,
+                        payload
+                );
+
+                if (sent) {
+                    scheduleResourceRequestTimeout(targetPeerId);
+                    return;
+                }
+            }
+
+            // The neighbor did not respond after the retry.
+            // Remove only this specific request.
+            if (!pendingResourceRequests.remove(targetPeerId, request)) {
+                return;
+            }
+            if (pendingBuild != null) {
+                pendingBuild.waitingForSellers.remove(targetPeerId);
+            }
+
+            System.out.println(
+                    "[TRADE] Peer " + targetPeerId
+                            + " did not respond after retry."
+            );
+
+            requestResourcesForPendingBuild();
+
+        }, 5, TimeUnit.SECONDS);
+    }
+}
