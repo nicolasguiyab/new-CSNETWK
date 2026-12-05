@@ -1,4 +1,3 @@
-
 package game;
 
 import data.Card;
@@ -9,6 +8,7 @@ import data.ResourceType;
 
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 public class GameManager {
@@ -49,7 +49,7 @@ public class GameManager {
 
     public Map<Integer, PlayerState> getAllPlayerStates() {
         return Collections.unmodifiableMap(
-                    new HashMap<>(playerStates)
+                new HashMap<>(playerStates)
         );
     }
 
@@ -58,9 +58,8 @@ public class GameManager {
     }
 
     public CardDatabase getCardDatabase() {
-            return cardDatabase;
+        return cardDatabase;
     }
-
 
     public Map<ResourceType, Integer> getMissingResourcesForBuild(
             int peerId,
@@ -76,7 +75,6 @@ public class GameManager {
 
         PlayerState player = getOrCreatePlayerState(peerId);
 
-        // Chained cards require no resources or coins.
         if (card.canChainFrom(player.getBuiltCards())) {
             return Collections.emptyMap();
         }
@@ -88,19 +86,16 @@ public class GameManager {
         );
     }
 
-
     public PlayerState getOrCreatePlayerState(int peerId) {
-         return playerStates.computeIfAbsent(
-                    peerId,
-                    PlayerState::new
-         );
+        return playerStates.computeIfAbsent(
+                peerId,
+                PlayerState::new
+        );
     }
 
     public boolean hasPlayerState(int peerId) {
-            return playerStates.containsKey(peerId);
-        }
-
-
+        return playerStates.containsKey(peerId);
+    }
 
     public boolean applyBuild(
             int peerId,
@@ -148,8 +143,6 @@ public class GameManager {
 
         boolean isFree = card.canChainFrom(player.getBuiltCards());
 
-        // Determine which resources are still missing
-        // after considering the player's own production.
         Map<ResourceType, Integer> missingResources =
                 isFree
                         ? Collections.emptyMap()
@@ -159,7 +152,6 @@ public class GameManager {
                         wonderBoard
                 );
 
-        // Verify that purchased resources cover every shortage.
         for (Map.Entry<ResourceType, Integer> entry
                 : missingResources.entrySet()) {
 
@@ -176,7 +168,6 @@ public class GameManager {
             }
         }
 
-        // Check that no unnecessary resource purchases were included.
         if (purchasedResources != null) {
             for (Map.Entry<ResourceType, Integer> entry
                     : purchasedResources.entrySet()) {
@@ -194,8 +185,6 @@ public class GameManager {
             }
         }
 
-        // Chaining makes the card free.
-        // Otherwise, pay its coin cost.
         if (!isFree && !player.spendCoins(card.getCoinCost())) {
             System.out.println("[GAME] Insufficient coins.");
             return false;
@@ -209,10 +198,6 @@ public class GameManager {
 
         return true;
     }
-
-
-
-
 
     public boolean applyWonderStage(
             int peerId,
@@ -275,7 +260,6 @@ public class GameManager {
         return true;
     }
 
-
     public boolean applyDiscard(int peerId) {
 
         PlayerState player = getOrCreatePlayerState(peerId);
@@ -289,4 +273,67 @@ public class GameManager {
         return true;
     }
 
+    public int computeShields(int peerId, WonderBoard wonderBoard) {
+        PlayerState player = getOrCreatePlayerState(peerId);
+        return player.getTotalShields(wonderBoard);
+    }
+
+    /**
+     * Resolves military conflict for all live peers in the Ring at the end of an Age (RFC Section 7.10).
+     * Win: +1 (Age I), +3 (Age II), +5 (Age III). Loss: -1. Tie: 0.
+     */
+    public void resolveMilitaryForAge(
+            int age,
+            List<Integer> liveRingOrder,
+            Map<Integer, WonderBoard> wonderBoardsByPeer) {
+
+        int winReward = switch (age) {
+            case 1 -> 1;
+            case 2 -> 3;
+            case 3 -> 5;
+            default -> throw new IllegalArgumentException("Invalid Age: " + age);
+        };
+
+        int n = liveRingOrder.size();
+        if (n < 2) return;
+
+        Map<Integer, Integer> shieldsByPeer = new HashMap<>();
+        for (int peerId : liveRingOrder) {
+            shieldsByPeer.put(peerId, computeShields(peerId, wonderBoardsByPeer.get(peerId)));
+        }
+
+        System.out.println("\n=== MILITARY RESOLUTION (AGE " + age + ") ===");
+        for (int i = 0; i < n; i++) {
+            int peerId = liveRingOrder.get(i);
+            int leftPeerId = liveRingOrder.get((i - 1 + n) % n);
+            int rightPeerId = liveRingOrder.get((i + 1) % n);
+
+            int myShields = shieldsByPeer.get(peerId);
+            int leftShields = shieldsByPeer.get(leftPeerId);
+            int rightShields = shieldsByPeer.get(rightPeerId);
+
+            PlayerState state = getOrCreatePlayerState(peerId);
+
+            int leftDelta = compareShields(myShields, leftShields, winReward);
+            int rightDelta = compareShields(myShields, rightShields, winReward);
+
+            if (leftDelta != 0) state.addMilitaryToken(leftDelta);
+            if (rightDelta != 0) state.addMilitaryToken(rightDelta);
+
+            System.out.printf(
+                    "Peer %d (Shields=%d) vs Left Peer %d (%d) -> %+d | vs Right Peer %d (%d) -> %+d | Total Military=%d%n",
+                    peerId, myShields,
+                    leftPeerId, leftShields, leftDelta,
+                    rightPeerId, rightShields, rightDelta,
+                    state.getMilitaryScore()
+            );
+        }
+        System.out.println("=========================================\n");
+    }
+
+    private int compareShields(int myShields, int neighborShields, int winReward) {
+        if (myShields > neighborShields) return winReward;
+        if (myShields < neighborShields) return -1;
+        return 0;
+    }
 }
