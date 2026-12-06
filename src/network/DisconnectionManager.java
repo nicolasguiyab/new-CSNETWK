@@ -33,6 +33,7 @@ public class DisconnectionManager {
     // Tracks active timeout checks and mesh votes per target manifestPeerId.
     private final Set<Integer> checkingPeers = new HashSet<>();
     private final Set<Integer> pongReceivedFrom = new HashSet<>();
+    private final Map<Integer, Set<Long>> pendingPingTimestamps = new HashMap<>();
     private final Set<Integer> votedForTarget = new HashSet<>();
     private final Map<Integer, Set<Integer>> deadVotes = new HashMap<>();
     private final Map<Integer, Set<Integer>> aliveVotes = new HashMap<>();
@@ -122,7 +123,7 @@ public class DisconnectionManager {
             handlePing(senderPeerId, payload);
             return true;
         } else if (type == MessageType.PONG) {
-            handlePong(senderPeerId);
+            handlePong(senderPeerId, payload);
             return true;
         } else if (type == MessageType.DISCONNECT) {
             handleDisconnect(senderPeerId, payload);
@@ -215,36 +216,89 @@ public class DisconnectionManager {
     }
 
     private void sendPing(PeerSession target) {
+        int peerId = target.getManifestPeerId();
+        long sentAtMs = System.currentTimeMillis();
+
+        synchronized (pendingPingTimestamps) {
+            pendingPingTimestamps
+                    .computeIfAbsent(peerId, k -> new HashSet<>())
+                    .add(sentAtMs);
+        }
+
         String payload = String.format(
                 Locale.ROOT,
-                "{\"target_peer\":%d,\"ts\":%d}",
-                target.getManifestPeerId(),
-                System.currentTimeMillis()
+                "{\"sent_at_ms\":%d}",
+                sentAtMs
         );
+
         sendUnreliablePacket(MessageType.PING, target, payload);
-        System.out.println("[PING SENT] -> Peer " + target.getManifestPeerId());
+
+        System.out.println("[PING SENT] -> Peer " + peerId
+                + " | sent_at_ms=" + sentAtMs);
     }
 
     private void handlePing(int senderPeerId, String payload) {
-        PeerSession sender = sessionManager.getSession(String.valueOf(senderPeerId));
-        if (sender != null && !sender.isDisconnected()) {
-            long ts = extractLongField(payload, "ts", System.currentTimeMillis());
-            String pongPayload = String.format(
-                    Locale.ROOT,
-                    "{\"target_peer\":%d,\"ts\":%d}",
-                    senderPeerId,
-                    ts
-            );
-            sendUnreliablePacket(MessageType.PONG, sender, pongPayload);
+        PeerSession sender =
+                sessionManager.getSession(String.valueOf(senderPeerId));
+
+        if (sender == null || sender.isDisconnected()) {
+            return;
         }
+
+        long sentAtMs = extractLongField(payload, "sent_at_ms", -1);
+
+        if (sentAtMs < 0) {
+            System.out.println("[PING ERROR] Invalid PING timestamp from Peer "
+                    + senderPeerId);
+            return;
+        }
+
+        String pongPayload = String.format(
+                Locale.ROOT,
+                "{\"echo_sent_at_ms\":%d}",
+                sentAtMs
+        );
+
+        sendUnreliablePacket(MessageType.PONG, sender, pongPayload);
+
+        System.out.println("[PONG SENT] -> Peer " + senderPeerId
+                + " | echo_sent_at_ms=" + sentAtMs);
     }
 
-    private void handlePong(int responderPeerId) {
-        System.out.println("[PONG RECEIVED] <- Peer " + responderPeerId);
+    private void handlePong(int responderPeerId, String payload) {
+        long echoedTimestamp =
+                extractLongField(payload, "echo_sent_at_ms", -1);
+
+        boolean matched = false;
+
+        synchronized (pendingPingTimestamps) {
+            Set<Long> timestamps =
+                    pendingPingTimestamps.get(responderPeerId);
+
+            if (timestamps != null) {
+                matched = timestamps.remove(echoedTimestamp);
+
+                if (timestamps.isEmpty()) {
+                    pendingPingTimestamps.remove(responderPeerId);
+                }
+            }
+        }
+
+        if (!matched) {
+            System.out.println("[PONG IGNORED] Invalid or unmatched timestamp from Peer "
+                    + responderPeerId);
+            return;
+        }
+
+        long rtt = System.currentTimeMillis() - echoedTimestamp;
+
+        System.out.println("[PONG RECEIVED] <- Peer " + responderPeerId
+                + " | RTT=" + rtt + " ms");
+
         pongReceivedFrom.add(responderPeerId);
 
         if (checkingPeers.contains(responderPeerId)) {
-            castVote(responderPeerId, false); // Vote ALIVE
+            castVote(responderPeerId, false);
         }
     }
 
@@ -381,6 +435,11 @@ public class DisconnectionManager {
     private void cleanupIncident(int targetPeerId) {
         checkingPeers.remove(targetPeerId);
         pongReceivedFrom.remove(targetPeerId);
+
+        synchronized (pendingPingTimestamps) {
+            pendingPingTimestamps.remove(targetPeerId);
+        }
+
         votedForTarget.remove(targetPeerId);
         deadVotes.remove(targetPeerId);
         aliveVotes.remove(targetPeerId);
