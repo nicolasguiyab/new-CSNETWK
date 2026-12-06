@@ -6,6 +6,7 @@ import data.WonderStage;
 import game.DraftManager;
 import game.GameManager;
 import game.PlayerState;
+import java.awt.BasicStroke;
 import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Component;
@@ -13,16 +14,26 @@ import java.awt.Cursor;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
+import java.awt.FontMetrics;
 import java.awt.GradientPaint;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
+import java.awt.GridBagLayout;
 import java.awt.GridLayout;
+import java.awt.RadialGradientPaint;
 import java.awt.RenderingHints;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
+import java.awt.geom.Ellipse2D;
+import java.awt.geom.Point2D;
+import java.awt.geom.RoundRectangle2D;
 import java.io.OutputStream;
 import java.io.PrintStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import javax.swing.BorderFactory;
@@ -31,9 +42,12 @@ import javax.swing.BoxLayout;
 import javax.swing.DefaultComboBoxModel;
 import javax.swing.DefaultListCellRenderer;
 import javax.swing.DefaultListModel;
+import javax.swing.Icon;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
 import javax.swing.JComboBox;
+import javax.swing.JComponent;
+import javax.swing.JDialog;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JList;
@@ -52,40 +66,57 @@ import javax.swing.UIManager;
 import javax.swing.border.EmptyBorder;
 import javax.swing.border.LineBorder;
 import javax.swing.border.TitledBorder;
+import javax.swing.plaf.basic.BasicTableHeaderUI;
 import javax.swing.table.DefaultTableCellRenderer;
 import javax.swing.table.DefaultTableModel;
 import javax.swing.table.JTableHeader;
 import lobby.PeerInfo;
+import scoring.ScoringManager;
 import session.PeerSession;
 
 public class PeerGUI extends JFrame {
 
-    // Palette — Midnight Navy, Antique Gold & Warm Ivory
-    private static final Color NAVY_DARK = new Color(18, 28, 46);
-    private static final Color NAVY_MID = new Color(30, 45, 72);
-    private static final Color GOLD_ACCENT = new Color(212, 175, 55);
-    private static final Color GOLD_SOFT = new Color(250, 243, 224);
-    private static final Color BG_CANVAS = new Color(241, 244, 249);
-    private static final Color CARD_SURFACE = Color.WHITE;
-    private static final Color BORDER_SUBTLE = new Color(214, 221, 232);
-    private static final Color TEXT_PRIMARY = new Color(24, 34, 52);
-    private static final Color TEXT_MUTED = new Color(96, 108, 128);
+    // Rustic Tavern & Ancient Wonders Palette
+    private static final Color WOOD_DARKEST = new Color(26, 16, 10);
+    private static final Color WOOD_DARK = new Color(46, 28, 16);
+    private static final Color WOOD_MEDIUM = new Color(76, 47, 26);
+    private static final Color WOOD_LIGHT = new Color(112, 72, 40);
 
-    private static final Color BTN_EMERALD = new Color(22, 130, 88);
-    private static final Color BTN_GOLD = new Color(184, 134, 11);
-    private static final Color BTN_SLATE = new Color(75, 85, 99);
-    private static final Color BTN_ROYAL = new Color(37, 99, 235);
-    private static final Color BTN_CRIMSON = new Color(185, 28, 28);
+    private static final Color TABLE_SURFACE_LIGHT = new Color(118, 92, 62);
+    private static final Color TABLE_SURFACE_DARK = new Color(72, 54, 34);
 
-    private static final Color CONSOLE_BG = new Color(15, 23, 42);
-    private static final Color CONSOLE_FG = new Color(216, 243, 220);
+    private static final Color PARCHMENT_LIGHT = new Color(250, 243, 228);
+    private static final Color PARCHMENT_MID = new Color(241, 230, 206);
+    private static final Color PARCHMENT_DARK = new Color(228, 213, 184);
+
+    private static final Color GOLD_BRIGHT = new Color(235, 193, 82);
+    private static final Color GOLD_ANTIQUE = new Color(184, 134, 42);
+    private static final Color BRONZE_TRIM = new Color(132, 92, 44);
+
+    private static final Color INK_PRIMARY = new Color(36, 23, 12);
+    private static final Color INK_MUTED = new Color(98, 76, 52);
+
+    private static final Color BTN_EMERALD = new Color(32, 118, 66);
+    private static final Color BTN_GOLD = new Color(176, 114, 20);
+    private static final Color BTN_CRIMSON = new Color(158, 42, 36);
+    private static final Color BTN_IRON = new Color(82, 70, 58);
+    private static final Color BTN_ROYAL = new Color(38, 86, 142);
+
+    private static final Color CONSOLE_BG = new Color(22, 16, 12);
+    private static final Color CONSOLE_FG = new Color(228, 214, 182);
 
     private final Peer peer;
     private final String roomCode;
 
     private JCheckBox verboseCheckBox;
-    private JLabel headerTitleLabel;
+    private JLabel headerPlayerLabel;
     private JLabel headerPhaseBadge;
+    private JLabel headerCoinsPill;
+    private JLabel headerMilitaryPill;
+    private JLabel headerStagesPill;
+    private JButton victoryScreenBtn;
+
+    private TabletopArenaPanel tabletopPanel;
 
     private DefaultTableModel rosterTableModel;
     private DefaultTableModel sessionTableModel;
@@ -95,7 +126,7 @@ public class PeerGUI extends JFrame {
     private JLabel ringSeatsLabel;
     private JLabel wonderHeaderLabel;
     private JLabel wonderStagesLabel;
-    private JLabel localStatsLabel;
+    private JLabel handHintLabel;
 
     private DefaultListModel<String> handListModel;
     private JList<String> handList;
@@ -107,6 +138,7 @@ public class PeerGUI extends JFrame {
 
     private JTextArea consoleLogArea;
     private Timer refreshTimer;
+    private boolean winnerDialogShown = false;
 
     public PeerGUI(Peer peer, String roomCode) {
         this.peer = peer;
@@ -119,69 +151,106 @@ public class PeerGUI extends JFrame {
     }
 
     private void setupWindow() {
-        setTitle("7 Wonders Duel P2P — " + peer.getDisplayName() + " [" + roomCode + "]");
-        setSize(1220, 760);
-        setMinimumSize(new Dimension(1040, 660));
+        setTitle("7 Wonders Duel P2P - " + peer.getDisplayName() + " [" + roomCode + "]");
+        setSize(1280, 815);
+        setMinimumSize(new Dimension(1080, 700));
         setLocationRelativeTo(null);
         setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
-        getContentPane().setBackground(BG_CANVAS);
-        setLayout(new BorderLayout(10, 10));
+        getContentPane().setBackground(WOOD_DARKEST);
+        setLayout(new BorderLayout(0, 0));
 
-        // 1. Gradient Top Header Bar
+        // 1. Top Rustic Ornamental Header Bar
+        add(buildTopHeaderBar(), BorderLayout.NORTH);
+
+        // 2. Center Oval Tabletop Arena with Seated Players, Wonder Scroll & Private Hand
+        tabletopPanel = new TabletopArenaPanel();
+        add(tabletopPanel, BorderLayout.CENTER);
+
+        // 3. Bottom Three-Column Rustic Dock
+        add(buildBottomDock(), BorderLayout.SOUTH);
+    }
+
+    private JPanel buildTopHeaderBar() {
         JPanel topPanel = new JPanel(new BorderLayout(12, 0)) {
             @Override
             protected void paintComponent(Graphics g) {
                 super.paintComponent(g);
                 Graphics2D g2 = (Graphics2D) g.create();
                 g2.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
-                GradientPaint gp = new GradientPaint(0, 0, NAVY_DARK, getWidth(), 0, NAVY_MID);
+                GradientPaint gp = new GradientPaint(0, 0, WOOD_DARKEST, 0, getHeight(), WOOD_DARK);
                 g2.setPaint(gp);
                 g2.fillRect(0, 0, getWidth(), getHeight());
-                g2.setColor(GOLD_ACCENT);
-                g2.fillRect(0, getHeight() - 3, getWidth(), 3);
+
+                g2.setColor(BRONZE_TRIM);
+                g2.fillRect(0, getHeight() - 4, getWidth(), 2);
+                g2.setColor(GOLD_BRIGHT);
+                g2.fillRect(0, getHeight() - 2, getWidth(), 2);
                 g2.dispose();
             }
         };
-        topPanel.setBorder(new EmptyBorder(12, 16, 14, 16));
+        topPanel.setBorder(new EmptyBorder(9, 14, 11, 14));
 
-        JPanel titleCluster = new JPanel(new FlowLayout(FlowLayout.LEFT, 12, 0));
-        titleCluster.setOpaque(false);
+        // Left: Carved Emblem + Local Player PFP & Name
+        JPanel leftCluster = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 0));
+        leftCluster.setOpaque(false);
 
-        JLabel emblemLabel = new JLabel("🏛 7 WONDERS DUEL");
-        emblemLabel.setForeground(GOLD_ACCENT);
-        emblemLabel.setFont(new Font("SansSerif", Font.BOLD, 16));
+        JLabel emblemLabel = new JLabel("\u2655 7 WONDERS DUEL");
+        emblemLabel.setForeground(GOLD_BRIGHT);
+        emblemLabel.setFont(new Font("Serif", Font.BOLD, 18));
 
-        headerTitleLabel = new JLabel("Peer: " + peer.getDisplayName()
-                + "  •  Room: " + roomCode
-                + "  •  UDP :" + peer.getGamePort());
-        headerTitleLabel.setForeground(Color.WHITE);
-        headerTitleLabel.setFont(new Font("SansSerif", Font.PLAIN, 13));
+        headerPlayerLabel = new JLabel(peer.getDisplayName() + "  \u2022  Room: " + roomCode + "  \u2022  :" + peer.getGamePort());
+        headerPlayerLabel.setIcon(new PlayerAvatarIcon(peer.getDisplayName(), 28, true));
+        headerPlayerLabel.setIconTextGap(8);
+        headerPlayerLabel.setForeground(PARCHMENT_LIGHT);
+        headerPlayerLabel.setFont(new Font("SansSerif", Font.BOLD, 12));
+
+        leftCluster.add(emblemLabel);
+        leftCluster.add(createVerticalDivider());
+        leftCluster.add(headerPlayerLabel);
+        topPanel.add(leftCluster, BorderLayout.WEST);
+
+        // Center: Currency / Stat Capsules & Phase Badge
+        JPanel centerStats = new JPanel(new FlowLayout(FlowLayout.CENTER, 8, 2));
+        centerStats.setOpaque(false);
+
+        headerCoinsPill = createStatCapsule("\u25C6 3 Coins", GOLD_BRIGHT);
+        headerMilitaryPill = createStatCapsule("\u2694 0 Mil VP", new Color(242, 130, 115));
+        headerStagesPill = createStatCapsule("\u25B2 0 Stages", new Color(138, 214, 165));
 
         headerPhaseBadge = new JLabel(" LOBBY ");
         headerPhaseBadge.setOpaque(true);
-        headerPhaseBadge.setBackground(GOLD_ACCENT);
-        headerPhaseBadge.setForeground(NAVY_DARK);
-        headerPhaseBadge.setFont(new Font("SansSerif", Font.BOLD, 12));
-        headerPhaseBadge.setBorder(new EmptyBorder(3, 8, 3, 8));
+        headerPhaseBadge.setBackground(GOLD_BRIGHT);
+        headerPhaseBadge.setForeground(WOOD_DARKEST);
+        headerPhaseBadge.setFont(new Font("Serif", Font.BOLD, 12));
+        headerPhaseBadge.setBorder(BorderFactory.createCompoundBorder(
+                new LineBorder(BRONZE_TRIM, 1, true),
+                new EmptyBorder(3, 10, 3, 10)
+        ));
 
-        titleCluster.add(emblemLabel);
-        titleCluster.add(headerTitleLabel);
-        titleCluster.add(headerPhaseBadge);
-        topPanel.add(titleCluster, BorderLayout.WEST);
+        centerStats.add(headerCoinsPill);
+        centerStats.add(headerMilitaryPill);
+        centerStats.add(headerStagesPill);
+        centerStats.add(headerPhaseBadge);
+        topPanel.add(centerStats, BorderLayout.CENTER);
 
-        JPanel topControls = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
-        topControls.setOpaque(false);
+        // Right: Lobby & Game Controls
+        JPanel rightControls = new JPanel(new FlowLayout(FlowLayout.RIGHT, 7, 0));
+        rightControls.setOpaque(false);
 
-        verboseCheckBox = new JCheckBox("Verbose Logs", peer.isVerbose());
-        verboseCheckBox.setForeground(Color.WHITE);
+        verboseCheckBox = new JCheckBox("Verbose", peer.isVerbose());
+        verboseCheckBox.setForeground(PARCHMENT_MID);
         verboseCheckBox.setFont(new Font("SansSerif", Font.PLAIN, 12));
         verboseCheckBox.setOpaque(false);
         verboseCheckBox.addActionListener(e -> peer.setVerbose(verboseCheckBox.isSelected()));
 
-        JButton startVoteBtn = createStyledButton("Start Game Vote", BTN_GOLD, Color.WHITE);
+        JButton startVoteBtn = createRusticButton("Start Vote", BTN_GOLD, Color.WHITE, 12);
         startVoteBtn.addActionListener(e -> peer.broadcastLobbyStartVote());
 
-        JButton quitBtn = createStyledButton("Quit", BTN_CRIMSON, Color.WHITE);
+        victoryScreenBtn = createRusticButton("\u2605 Standings", BTN_ROYAL, Color.WHITE, 12);
+        victoryScreenBtn.setToolTipText("View Final Standings & Winner Screen");
+        victoryScreenBtn.addActionListener(e -> showWinnerDialog(true));
+
+        JButton quitBtn = createRusticButton("Quit", BTN_CRIMSON, Color.WHITE, 12);
         quitBtn.addActionListener(e -> {
             if (refreshTimer != null) {
                 refreshTimer.stop();
@@ -191,183 +260,64 @@ public class PeerGUI extends JFrame {
             System.exit(0);
         });
 
-        topControls.add(verboseCheckBox);
-        topControls.add(startVoteBtn);
-        topControls.add(quitBtn);
-        topPanel.add(topControls, BorderLayout.EAST);
+        rightControls.add(verboseCheckBox);
+        rightControls.add(startVoteBtn);
+        rightControls.add(victoryScreenBtn);
+        rightControls.add(quitBtn);
+        topPanel.add(rightControls, BorderLayout.EAST);
 
-        add(topPanel, BorderLayout.NORTH);
-
-        // 2. Left Sidebar: Lobby Roster + Mesh Sessions & Item 5 Controls
-        JPanel leftPanel = new JPanel(new GridLayout(2, 1, 10, 10));
-        leftPanel.setPreferredSize(new Dimension(410, 0));
-        leftPanel.setOpaque(false);
-        leftPanel.setBorder(new EmptyBorder(0, 10, 10, 0));
-
-        // Top-left: Lobby Roster
-        JPanel rosterPanel = createCardPanel("Lobby Discovery Roster");
-        rosterTableModel = new DefaultTableModel(new String[]{"Player", "Lobby ID", "Endpoint"}, 0) {
-            @Override
-            public boolean isCellEditable(int r, int c) {
-                return false;
-            }
-        };
-        JTable rosterTable = new JTable(rosterTableModel);
-        styleTable(rosterTable);
-        rosterPanel.add(wrapScrollPane(rosterTable), BorderLayout.CENTER);
-
-        // Bottom-left: Active Mesh Sessions & Item 5 Disconnection Consensus
-        JPanel sessionPanel = createCardPanel("Mesh Ring & Disconnection Consensus");
-        sessionTableModel = new DefaultTableModel(new String[]{"ID", "Player", "Seat", "Wonder", "Status"}, 0) {
-            @Override
-            public boolean isCellEditable(int r, int c) {
-                return false;
-            }
-        };
-        sessionTable = new JTable(sessionTableModel);
-        styleTable(sessionTable);
-        sessionTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
-        sessionTable.getColumnModel().getColumn(0).setMaxWidth(42);
-        sessionTable.getColumnModel().getColumn(2).setMaxWidth(48);
-        sessionTable.getColumnModel().getColumn(4).setCellRenderer(new StatusBadgeRenderer());
-        sessionPanel.add(wrapScrollPane(sessionTable), BorderLayout.CENTER);
-
-        JPanel item5Buttons = new JPanel(new GridLayout(1, 2, 8, 0));
-        item5Buttons.setOpaque(false);
-        item5Buttons.setBorder(new EmptyBorder(6, 0, 0, 0));
-
-        JButton pingCheckBtn = createStyledButton("Check Timeout (PING)", NAVY_MID, Color.WHITE);
-        pingCheckBtn.addActionListener(e -> triggerTimeoutCheck());
-
-        JButton sendErrorBtn = createStyledButton("Broadcast ERROR", BTN_SLATE, Color.WHITE);
-        sendErrorBtn.addActionListener(e -> triggerProtocolError());
-
-        item5Buttons.add(pingCheckBtn);
-        item5Buttons.add(sendErrorBtn);
-        sessionPanel.add(item5Buttons, BorderLayout.SOUTH);
-
-        leftPanel.add(rosterPanel);
-        leftPanel.add(sessionPanel);
-        add(leftPanel, BorderLayout.WEST);
-
-        // 3. Center Tabbed Workspace
-        JTabbedPane tabs = new JTabbedPane();
-        tabs.setFont(new Font("SansSerif", Font.BOLD, 13));
-        tabs.setBorder(new EmptyBorder(0, 0, 10, 10));
-        tabs.addTab("  Draft & Game Board  ", buildGameTab());
-        tabs.addTab("  Chat (DM & Group)  ", buildChatTab());
-        tabs.addTab("  Protocol / Verbose Log  ", buildLogTab());
-
-        add(tabs, BorderLayout.CENTER);
+        return topPanel;
     }
 
-    private JPanel buildGameTab() {
-        JPanel panel = new JPanel(new BorderLayout(10, 10));
-        panel.setBackground(BG_CANVAS);
-        panel.setBorder(new EmptyBorder(10, 10, 10, 10));
+    private JPanel buildBottomDock() {
+        JPanel dock = new JPanel(new BorderLayout(10, 0)) {
+            @Override
+            protected void paintComponent(Graphics g) {
+                super.paintComponent(g);
+                Graphics2D g2 = (Graphics2D) g.create();
+                GradientPaint gp = new GradientPaint(0, 0, WOOD_DARK, 0, getHeight(), WOOD_DARKEST);
+                g2.setPaint(gp);
+                g2.fillRect(0, 0, getWidth(), getHeight());
+                g2.setColor(GOLD_ANTIQUE);
+                g2.fillRect(0, 0, getWidth(), 2);
+                g2.dispose();
+            }
+        };
+        dock.setPreferredSize(new Dimension(0, 228));
+        dock.setBorder(new EmptyBorder(9, 12, 10, 12));
 
-        // Top Banner: Turn Progress + Wonder Board Showcase
-        JPanel topCards = new JPanel(new GridLayout(1, 2, 10, 0));
-        topCards.setOpaque(false);
+        // 1. Left Dock: Tabbed Scoreboard / Lobby & Mesh / Protocol Log
+        JTabbedPane leftTabs = new JTabbedPane();
+        leftTabs.setPreferredSize(new Dimension(430, 0));
+        leftTabs.setFont(new Font("SansSerif", Font.BOLD, 11));
+        leftTabs.setBackground(WOOD_MEDIUM);
+        leftTabs.setForeground(INK_PRIMARY);
 
-        // Left Card: Turn & Ring Status
-        JPanel turnCard = createCardPanel("Draft Turn & Ring Neighbors");
-        JPanel turnBody = new JPanel();
-        turnBody.setOpaque(false);
-        turnBody.setLayout(new BoxLayout(turnBody, BoxLayout.Y_AXIS));
+        leftTabs.addTab("Scoreboard", buildTableauDockTab());
+        leftTabs.addTab("Lobby & Ring", buildNetworkDockTab());
+        leftTabs.addTab("Protocol Log", buildLogDockTab());
 
-        draftStatusLabel = new JLabel("Age: -  •  Turn: -  •  Phase: IDLE");
-        draftStatusLabel.setFont(new Font("SansSerif", Font.BOLD, 14));
-        draftStatusLabel.setForeground(TEXT_PRIMARY);
+        // 2. Center Dock: Tactile Action Buttons (BUILD / WONDER STAGE / DISCARD)
+        JPanel centerActions = buildActionDockPanel();
 
-        ringSeatsLabel = new JLabel("Waiting for Randomness Ceremony & Seat Assignment...");
-        ringSeatsLabel.setFont(new Font("SansSerif", Font.PLAIN, 12));
-        ringSeatsLabel.setForeground(TEXT_MUTED);
+        // 3. Right Dock: Direct & Group Peer Chat
+        JPanel rightChat = buildChatDockPanel();
+        rightChat.setPreferredSize(new Dimension(350, 0));
 
-        localStatsLabel = new JLabel("Coins: 3   |   Military VP: 0   |   Wonder Stages: 0");
-        localStatsLabel.setFont(new Font("SansSerif", Font.BOLD, 12));
-        localStatsLabel.setForeground(NAVY_MID);
+        dock.add(leftTabs, BorderLayout.WEST);
+        dock.add(centerActions, BorderLayout.CENTER);
+        dock.add(rightChat, BorderLayout.EAST);
 
-        turnBody.add(draftStatusLabel);
-        turnBody.add(Box.createVerticalStrut(4));
-        turnBody.add(ringSeatsLabel);
-        turnBody.add(Box.createVerticalStrut(6));
-        turnBody.add(localStatsLabel);
+        return dock;
+    }
 
-        JButton startTurnBtn = createStyledButton("Start Age I Turn 1", BTN_ROYAL, Color.WHITE);
-        startTurnBtn.addActionListener(e -> peer.guiStartDraftTurn());
+    private JPanel buildTableauDockTab() {
+        JPanel panel = new JPanel(new BorderLayout(4, 4));
+        panel.setBackground(PARCHMENT_LIGHT);
+        panel.setBorder(new EmptyBorder(4, 4, 4, 4));
 
-        turnCard.add(turnBody, BorderLayout.CENTER);
-        turnCard.add(startTurnBtn, BorderLayout.EAST);
-
-        // Right Card: Wonder Board Showcase
-        JPanel wonderCard = createCardPanel("Your Assigned Wonder Board");
-        wonderCard.setBackground(GOLD_SOFT);
-        JPanel wonderBody = new JPanel();
-        wonderBody.setOpaque(false);
-        wonderBody.setLayout(new BoxLayout(wonderBody, BoxLayout.Y_AXIS));
-
-        wonderHeaderLabel = new JLabel("Not assigned yet (Complete Lobby Start Vote)");
-        wonderHeaderLabel.setFont(new Font("SansSerif", Font.BOLD, 13));
-        wonderHeaderLabel.setForeground(NAVY_DARK);
-
-        wonderStagesLabel = new JLabel("Stages will appear once the Randomness Ceremony finishes.");
-        wonderStagesLabel.setFont(new Font("SansSerif", Font.PLAIN, 12));
-        wonderStagesLabel.setForeground(TEXT_MUTED);
-
-        wonderBody.add(wonderHeaderLabel);
-        wonderBody.add(Box.createVerticalStrut(5));
-        wonderBody.add(wonderStagesLabel);
-        wonderCard.add(wonderBody, BorderLayout.CENTER);
-
-        topCards.add(turnCard);
-        topCards.add(wonderCard);
-        panel.add(topCards, BorderLayout.NORTH);
-
-        // Center Split: Private Hand + Public Tableaux
-        JPanel centerSplit = new JPanel(new GridLayout(2, 1, 10, 10));
-        centerSplit.setOpaque(false);
-
-        // Private Hand Panel
-        JPanel handPanel = createCardPanel("Your Private Hand — Select a Card & Commit Your Action");
-        handListModel = new DefaultListModel<>();
-        handList = new JList<>(handListModel);
-        handList.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
-        handList.setFixedCellHeight(30);
-        handList.setCellRenderer(new CardHandRenderer());
-        handPanel.add(wrapScrollPane(handList), BorderLayout.CENTER);
-
-        JPanel actionBar = new JPanel(new BorderLayout());
-        actionBar.setOpaque(false);
-        actionBar.setBorder(new EmptyBorder(6, 0, 0, 0));
-
-        JLabel hintLabel = new JLabel("Tip: Card colors are shown on the left edge. Commits are sealed with SHA-256.");
-        hintLabel.setFont(new Font("SansSerif", Font.ITALIC, 11));
-        hintLabel.setForeground(TEXT_MUTED);
-        actionBar.add(hintLabel, BorderLayout.WEST);
-
-        JPanel actionButtons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
-        actionButtons.setOpaque(false);
-
-        JButton buildBtn = createStyledButton("BUILD Card", BTN_EMERALD, Color.WHITE);
-        buildBtn.addActionListener(e -> submitDraftChoice("BUILD"));
-
-        JButton wonderBtn = createStyledButton("Build WONDER STAGE", BTN_GOLD, Color.WHITE);
-        wonderBtn.addActionListener(e -> submitDraftChoice("WONDER_STAGE"));
-
-        JButton discardBtn = createStyledButton("DISCARD (+3 Coins)", BTN_SLATE, Color.WHITE);
-        discardBtn.addActionListener(e -> submitDraftChoice("DISCARD"));
-
-        actionButtons.add(buildBtn);
-        actionButtons.add(wonderBtn);
-        actionButtons.add(discardBtn);
-        actionBar.add(actionButtons, BorderLayout.EAST);
-        handPanel.add(actionBar, BorderLayout.SOUTH);
-
-        // Public Tableaux & Live Scoreboard Panel
-        JPanel tableauPanel = createCardPanel("Public Player Tableaux & Live Scoreboard");
         tableauTableModel = new DefaultTableModel(
-                new String[]{"Player", "Coins", "Military VP", "Stages", "Est. Total VP", "Built Structures"}, 0
+                new String[]{"Player", "Coins", "Mil", "Stg", "VP", "Built Structures"}, 0
         ) {
             @Override
             public boolean isCellEditable(int r, int c) {
@@ -375,83 +325,529 @@ public class PeerGUI extends JFrame {
             }
         };
         JTable tableauTable = new JTable(tableauTableModel);
-        styleTable(tableauTable);
-        tableauTable.getColumnModel().getColumn(0).setPreferredWidth(130);
-        tableauTable.getColumnModel().getColumn(1).setMaxWidth(65);
-        tableauTable.getColumnModel().getColumn(2).setMaxWidth(85);
-        tableauTable.getColumnModel().getColumn(3).setMaxWidth(65);
-        tableauTable.getColumnModel().getColumn(4).setMaxWidth(95);
-        tableauPanel.add(wrapScrollPane(tableauTable), BorderLayout.CENTER);
+        styleRusticTable(tableauTable);
+        tableauTable.getColumnModel().getColumn(0).setCellRenderer(new PlayerCellRenderer());
+        tableauTable.getColumnModel().getColumn(0).setPreferredWidth(115);
+        tableauTable.getColumnModel().getColumn(1).setMaxWidth(45);
+        tableauTable.getColumnModel().getColumn(2).setMaxWidth(38);
+        tableauTable.getColumnModel().getColumn(3).setMaxWidth(36);
+        tableauTable.getColumnModel().getColumn(4).setMaxWidth(48);
 
-        centerSplit.add(handPanel);
-        centerSplit.add(tableauPanel);
-        panel.add(centerSplit, BorderLayout.CENTER);
+        panel.add(wrapRusticScrollPane(tableauTable), BorderLayout.CENTER);
+        return panel;
+    }
+
+    private JPanel buildNetworkDockTab() {
+        JPanel wrapper = new JPanel(new BorderLayout(4, 4));
+        wrapper.setBackground(PARCHMENT_LIGHT);
+        wrapper.setBorder(new EmptyBorder(4, 4, 4, 4));
+
+        JTabbedPane subTabs = new JTabbedPane();
+        subTabs.setFont(new Font("SansSerif", Font.BOLD, 11));
+
+        // Sub-tab A: Mesh Ring & Consensus
+        JPanel meshPanel = new JPanel(new BorderLayout(4, 4));
+        meshPanel.setBackground(PARCHMENT_LIGHT);
+
+        sessionTableModel = new DefaultTableModel(new String[]{"ID", "Player", "Seat", "Wonder", "Status"}, 0) {
+            @Override
+            public boolean isCellEditable(int r, int c) {
+                return false;
+            }
+        };
+        sessionTable = new JTable(sessionTableModel);
+        styleRusticTable(sessionTable);
+        sessionTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        sessionTable.getColumnModel().getColumn(0).setMaxWidth(34);
+        sessionTable.getColumnModel().getColumn(1).setCellRenderer(new PlayerCellRenderer());
+        sessionTable.getColumnModel().getColumn(2).setMaxWidth(40);
+        sessionTable.getColumnModel().getColumn(4).setCellRenderer(new StatusBadgeRenderer());
+        meshPanel.add(wrapRusticScrollPane(sessionTable), BorderLayout.CENTER);
+
+        JPanel item5Bar = new JPanel(new GridLayout(1, 2, 6, 0));
+        item5Bar.setOpaque(false);
+        JButton pingCheckBtn = createRusticButton("Check Timeout (PING)", WOOD_MEDIUM, PARCHMENT_LIGHT, 11);
+        pingCheckBtn.addActionListener(e -> triggerTimeoutCheck());
+        JButton sendErrorBtn = createRusticButton("Broadcast ERROR", BTN_IRON, PARCHMENT_LIGHT, 11);
+        sendErrorBtn.addActionListener(e -> triggerProtocolError());
+        item5Bar.add(pingCheckBtn);
+        item5Bar.add(sendErrorBtn);
+        meshPanel.add(item5Bar, BorderLayout.SOUTH);
+
+        // Sub-tab B: Lobby Discovery Roster
+        JPanel rosterPanel = new JPanel(new BorderLayout());
+        rosterPanel.setBackground(PARCHMENT_LIGHT);
+        rosterTableModel = new DefaultTableModel(new String[]{"Player", "Lobby ID", "Endpoint"}, 0) {
+            @Override
+            public boolean isCellEditable(int r, int c) {
+                return false;
+            }
+        };
+        JTable rosterTable = new JTable(rosterTableModel);
+        styleRusticTable(rosterTable);
+        rosterTable.getColumnModel().getColumn(0).setCellRenderer(new PlayerCellRenderer());
+        rosterPanel.add(wrapRusticScrollPane(rosterTable), BorderLayout.CENTER);
+
+        subTabs.addTab("Mesh Ring", meshPanel);
+        subTabs.addTab("Lobby Roster", rosterPanel);
+        wrapper.add(subTabs, BorderLayout.CENTER);
+        return wrapper;
+    }
+
+    private JPanel buildLogDockTab() {
+        JPanel panel = new JPanel(new BorderLayout(4, 4));
+        panel.setBackground(WOOD_DARK);
+        panel.setBorder(new EmptyBorder(4, 4, 4, 4));
+
+        consoleLogArea = new JTextArea();
+        consoleLogArea.setEditable(false);
+        consoleLogArea.setFont(new Font("Monospaced", Font.PLAIN, 11));
+        consoleLogArea.setBackground(CONSOLE_BG);
+        consoleLogArea.setForeground(CONSOLE_FG);
+        consoleLogArea.setCaretColor(GOLD_BRIGHT);
+        consoleLogArea.setBorder(new EmptyBorder(6, 8, 6, 8));
+
+        JButton clearBtn = createRusticButton("Clear Log", BTN_IRON, PARCHMENT_LIGHT, 11);
+        clearBtn.addActionListener(e -> consoleLogArea.setText(""));
+
+        JPanel topRow = new JPanel(new BorderLayout());
+        topRow.setOpaque(false);
+        JLabel lbl = new JLabel(" Live UDP Protocol Trace (0x01 - 0x19)");
+        lbl.setForeground(GOLD_BRIGHT);
+        lbl.setFont(new Font("SansSerif", Font.BOLD, 11));
+        topRow.add(lbl, BorderLayout.WEST);
+        topRow.add(clearBtn, BorderLayout.EAST);
+
+        panel.add(topRow, BorderLayout.NORTH);
+        panel.add(wrapRusticScrollPane(consoleLogArea), BorderLayout.CENTER);
+        return panel;
+    }
+
+    private JPanel buildActionDockPanel() {
+        JPanel panel = new JPanel(new BorderLayout(8, 8)) {
+            @Override
+            protected void paintComponent(Graphics g) {
+                super.paintComponent(g);
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                g2.setColor(new Color(34, 21, 13));
+                g2.fillRoundRect(0, 0, getWidth() - 1, getHeight() - 1, 14, 14);
+                g2.setColor(BRONZE_TRIM);
+                g2.drawRoundRect(0, 0, getWidth() - 1, getHeight() - 1, 14, 14);
+                g2.dispose();
+            }
+        };
+        panel.setOpaque(false);
+        panel.setBorder(new EmptyBorder(10, 12, 10, 12));
+
+        // Top info strip inside action dock
+        JPanel topStrip = new JPanel(new BorderLayout(8, 0));
+        topStrip.setOpaque(false);
+
+        ringSeatsLabel = new JLabel("Awaiting Ceremony & Seats...");
+        ringSeatsLabel.setForeground(GOLD_BRIGHT);
+        ringSeatsLabel.setFont(new Font("SansSerif", Font.BOLD, 12));
+
+        JButton startTurnBtn = createRusticButton("\u25B6 Start Age I Turn 1", BTN_ROYAL, Color.WHITE, 11);
+        startTurnBtn.addActionListener(e -> peer.guiStartDraftTurn());
+
+        topStrip.add(ringSeatsLabel, BorderLayout.CENTER);
+        topStrip.add(startTurnBtn, BorderLayout.EAST);
+        panel.add(topStrip, BorderLayout.NORTH);
+
+        // Center 3 Big Tactile Tabletop Action Buttons
+        JPanel buttonGrid = new JPanel(new GridLayout(1, 3, 10, 0));
+        buttonGrid.setOpaque(false);
+
+        JButton buildBtn = createBigActionButton("\u25B2 BUILD CARD", "Construct selected card", BTN_EMERALD);
+        buildBtn.addActionListener(e -> submitDraftChoice("BUILD"));
+
+        JButton wonderBtn = createBigActionButton("\u2726 WONDER STAGE", "Tuck card under Wonder", BTN_GOLD);
+        wonderBtn.addActionListener(e -> submitDraftChoice("WONDER_STAGE"));
+
+        JButton discardBtn = createBigActionButton("\u25C6 DISCARD", "Gain +3 Treasury Coins", BTN_CRIMSON);
+        discardBtn.addActionListener(e -> submitDraftChoice("DISCARD"));
+
+        buttonGrid.add(buildBtn);
+        buttonGrid.add(wonderBtn);
+        buttonGrid.add(discardBtn);
+        panel.add(buttonGrid, BorderLayout.CENTER);
+
+        // Bottom hint strip
+        handHintLabel = new JLabel("Select a card from your hand above, then commit your sealed move.");
+        handHintLabel.setForeground(PARCHMENT_DARK);
+        handHintLabel.setFont(new Font("SansSerif", Font.ITALIC, 11));
+        handHintLabel.setHorizontalAlignment(SwingConstants.CENTER);
+        panel.add(handHintLabel, BorderLayout.SOUTH);
 
         return panel;
     }
 
-    private JPanel buildChatTab() {
-        JPanel panel = new JPanel(new BorderLayout(8, 8));
-        panel.setBackground(BG_CANVAS);
-        panel.setBorder(new EmptyBorder(10, 10, 10, 10));
+    private JPanel buildChatDockPanel() {
+        JPanel panel = new JPanel(new BorderLayout(5, 5)) {
+            @Override
+            protected void paintComponent(Graphics g) {
+                super.paintComponent(g);
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                g2.setColor(new Color(34, 21, 13));
+                g2.fillRoundRect(0, 0, getWidth() - 1, getHeight() - 1, 14, 14);
+                g2.setColor(BRONZE_TRIM);
+                g2.drawRoundRect(0, 0, getWidth() - 1, getHeight() - 1, 14, 14);
+                g2.dispose();
+            }
+        };
+        panel.setOpaque(false);
+        panel.setBorder(new EmptyBorder(8, 10, 8, 10));
 
-        JPanel chatCard = createCardPanel("Encrypted-Session Peer Chat (Direct & Group Broadcast)");
+        JPanel headerRow = new JPanel(new BorderLayout(6, 0));
+        headerRow.setOpaque(false);
+        JLabel chatTitle = new JLabel("\u2709 Tavern Chat");
+        chatTitle.setForeground(GOLD_BRIGHT);
+        chatTitle.setFont(new Font("Serif", Font.BOLD, 13));
+
+        chatTargetCombo = new JComboBox<>(new String[]{"All Peers (Group Chat)"});
+        chatTargetCombo.setFont(new Font("SansSerif", Font.PLAIN, 11));
+        chatTargetCombo.setBackground(PARCHMENT_LIGHT);
+        chatTargetCombo.setForeground(INK_PRIMARY);
+
+        headerRow.add(chatTitle, BorderLayout.WEST);
+        headerRow.add(chatTargetCombo, BorderLayout.EAST);
+        panel.add(headerRow, BorderLayout.NORTH);
+
         chatArea = new JTextArea();
         chatArea.setEditable(false);
         chatArea.setLineWrap(true);
         chatArea.setWrapStyleWord(true);
-        chatArea.setFont(new Font("SansSerif", Font.PLAIN, 13));
-        chatArea.setBackground(new Color(250, 251, 253));
-        chatArea.setBorder(new EmptyBorder(8, 8, 8, 8));
-        chatCard.add(wrapScrollPane(chatArea), BorderLayout.CENTER);
+        chatArea.setFont(new Font("SansSerif", Font.PLAIN, 12));
+        chatArea.setBackground(PARCHMENT_LIGHT);
+        chatArea.setForeground(INK_PRIMARY);
+        chatArea.setBorder(new EmptyBorder(5, 7, 5, 7));
+        panel.add(wrapRusticScrollPane(chatArea), BorderLayout.CENTER);
 
-        JPanel inputBar = new JPanel(new BorderLayout(8, 0));
-        inputBar.setOpaque(false);
-        inputBar.setBorder(new EmptyBorder(8, 0, 0, 0));
-
-        chatTargetCombo = new JComboBox<>(new String[]{"All Peers (Group Chat)"});
-        chatTargetCombo.setFont(new Font("SansSerif", Font.PLAIN, 12));
+        JPanel inputRow = new JPanel(new BorderLayout(6, 0));
+        inputRow.setOpaque(false);
 
         chatInputField = new JTextField();
-        chatInputField.setFont(new Font("SansSerif", Font.PLAIN, 13));
-
-        JButton sendBtn = createStyledButton("Send Message", BTN_ROYAL, Color.WHITE);
-        sendBtn.addActionListener(e -> sendChat());
+        chatInputField.setFont(new Font("SansSerif", Font.PLAIN, 12));
+        chatInputField.setBackground(PARCHMENT_LIGHT);
+        chatInputField.setForeground(INK_PRIMARY);
+        chatInputField.setBorder(BorderFactory.createCompoundBorder(
+                new LineBorder(BRONZE_TRIM, 1),
+                new EmptyBorder(4, 7, 4, 7)
+        ));
         chatInputField.addActionListener(e -> sendChat());
 
-        inputBar.add(chatTargetCombo, BorderLayout.WEST);
-        inputBar.add(chatInputField, BorderLayout.CENTER);
-        inputBar.add(sendBtn, BorderLayout.EAST);
+        JButton sendBtn = createRusticButton("Send", BTN_GOLD, Color.WHITE, 11);
+        sendBtn.addActionListener(e -> sendChat());
 
-        chatCard.add(inputBar, BorderLayout.SOUTH);
-        panel.add(chatCard, BorderLayout.CENTER);
+        inputRow.add(chatInputField, BorderLayout.CENTER);
+        inputRow.add(sendBtn, BorderLayout.EAST);
+        panel.add(inputRow, BorderLayout.SOUTH);
+
         return panel;
     }
 
-    private JPanel buildLogTab() {
-        JPanel panel = new JPanel(new BorderLayout(8, 8));
-        panel.setBackground(BG_CANVAS);
-        panel.setBorder(new EmptyBorder(10, 10, 10, 10));
+    /**
+     * Custom rustic gaming tabletop arena with aged oak planks, oval
+     * stone/parchment board, seated players with circular initial avatars +
+     * nameplates, Wonder banner, and the player's private hand.
+     */
+    private class TabletopArenaPanel extends JPanel {
 
-        JPanel logCard = createCardPanel("Live UDP Packet & Protocol Trace (0x01 – 0x19)");
-        consoleLogArea = new JTextArea();
-        consoleLogArea.setEditable(false);
-        consoleLogArea.setFont(new Font("Monospaced", Font.PLAIN, 12));
-        consoleLogArea.setBackground(CONSOLE_BG);
-        consoleLogArea.setForeground(CONSOLE_FG);
-        consoleLogArea.setCaretColor(Color.WHITE);
-        consoleLogArea.setBorder(new EmptyBorder(8, 10, 8, 10));
-        logCard.add(wrapScrollPane(consoleLogArea), BorderLayout.CENTER);
+        private final JPanel centerParchmentWorkspace;
+        private final List<SeatVisual> currentSeats = new ArrayList<>();
 
-        JPanel bottomBar = new JPanel(new FlowLayout(FlowLayout.RIGHT, 0, 4));
-        bottomBar.setOpaque(false);
-        JButton clearBtn = createStyledButton("Clear Console", BTN_SLATE, Color.WHITE);
-        clearBtn.addActionListener(e -> consoleLogArea.setText(""));
-        bottomBar.add(clearBtn);
-        logCard.add(bottomBar, BorderLayout.SOUTH);
+        public TabletopArenaPanel() {
+            setLayout(null);
+            setOpaque(true);
 
-        panel.add(logCard, BorderLayout.CENTER);
-        return panel;
+            // Center Parchment Workspace (Wonder Board + Private Hand)
+            centerParchmentWorkspace = new JPanel(new BorderLayout(6, 6)) {
+                @Override
+                protected void paintComponent(Graphics g) {
+                    Graphics2D g2 = (Graphics2D) g.create();
+                    g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                    GradientPaint gp = new GradientPaint(0, 0, PARCHMENT_LIGHT, 0, getHeight(), PARCHMENT_MID);
+                    g2.setPaint(gp);
+                    g2.fillRoundRect(0, 0, getWidth() - 1, getHeight() - 1, 16, 16);
+
+                    g2.setStroke(new BasicStroke(2f));
+                    g2.setColor(GOLD_ANTIQUE);
+                    g2.drawRoundRect(1, 1, getWidth() - 3, getHeight() - 3, 16, 16);
+                    g2.dispose();
+                }
+            };
+            centerParchmentWorkspace.setOpaque(false);
+            centerParchmentWorkspace.setBorder(new EmptyBorder(8, 12, 8, 12));
+
+            // Top of center scroll: Turn Status + Wonder Board
+            JPanel scrollHeader = new JPanel(new BorderLayout(8, 4));
+            scrollHeader.setOpaque(false);
+            scrollHeader.setBorder(BorderFactory.createMatteBorder(0, 0, 1, 0, BRONZE_TRIM));
+
+            JPanel wonderTextStack = new JPanel();
+            wonderTextStack.setOpaque(false);
+            wonderTextStack.setLayout(new BoxLayout(wonderTextStack, BoxLayout.Y_AXIS));
+
+            wonderHeaderLabel = new JLabel("\u2655 Wonder: Pending Randomness Ceremony (Click 'Start Vote' in Lobby)");
+            wonderHeaderLabel.setFont(new Font("Serif", Font.BOLD, 14));
+            wonderHeaderLabel.setForeground(INK_PRIMARY);
+
+            wonderStagesLabel = new JLabel("Stages and starting resource will appear once seats are dealt.");
+            wonderStagesLabel.setFont(new Font("SansSerif", Font.PLAIN, 11));
+            wonderStagesLabel.setForeground(INK_MUTED);
+
+            wonderTextStack.add(wonderHeaderLabel);
+            wonderTextStack.add(Box.createVerticalStrut(2));
+            wonderTextStack.add(wonderStagesLabel);
+            wonderTextStack.add(Box.createVerticalStrut(4));
+
+            draftStatusLabel = new JLabel("Age: -  \u2022  Turn: -  \u2022  Phase: LOBBY");
+            draftStatusLabel.setFont(new Font("Serif", Font.BOLD, 13));
+            draftStatusLabel.setForeground(new Color(128, 64, 18));
+            draftStatusLabel.setHorizontalAlignment(SwingConstants.RIGHT);
+
+            scrollHeader.add(wonderTextStack, BorderLayout.CENTER);
+            scrollHeader.add(draftStatusLabel, BorderLayout.EAST);
+            centerParchmentWorkspace.add(scrollHeader, BorderLayout.NORTH);
+
+            // Center of scroll: Private Hand List
+            handListModel = new DefaultListModel<>();
+            handList = new JList<>(handListModel);
+            handList.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+            handList.setFixedCellHeight(29);
+            handList.setOpaque(false);
+            handList.setBackground(PARCHMENT_LIGHT);
+            handList.setCellRenderer(new RusticCardHandRenderer());
+
+            JScrollPane handScroll = new JScrollPane(handList);
+            handScroll.setBorder(new LineBorder(BRONZE_TRIM, 1));
+            handScroll.getViewport().setBackground(PARCHMENT_LIGHT);
+            centerParchmentWorkspace.add(handScroll, BorderLayout.CENTER);
+
+            add(centerParchmentWorkspace);
+
+            // Allow clicking a player seat around the table to select them in Mesh Ring / Chat
+            addMouseListener(new MouseAdapter() {
+                @Override
+                public void mouseClicked(MouseEvent e) {
+                    for (SeatVisual sv : currentSeats) {
+                        if (sv.hitBounds != null && sv.hitBounds.contains(e.getPoint()) && !sv.isLocal) {
+                            selectPeerInTablesAndChat(sv.peerId, sv.displayName);
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+
+        public void updateSeats(List<SeatVisual> seats) {
+            currentSeats.clear();
+            currentSeats.addAll(seats);
+            repaint();
+        }
+
+        @Override
+        public void doLayout() {
+            int w = getWidth();
+            int h = getHeight();
+            int sideMargin = Math.max(185, (int) (w * 0.16));
+            int topMargin = 104;
+            int bottomMargin = 108;
+
+            int cw = Math.max(420, w - sideMargin * 2);
+            int ch = Math.max(150, h - topMargin - bottomMargin);
+            centerParchmentWorkspace.setBounds(sideMargin, topMargin, cw, ch);
+        }
+
+        @Override
+        protected void paintComponent(Graphics g) {
+            super.paintComponent(g);
+            Graphics2D g2 = (Graphics2D) g.create();
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+
+            int w = getWidth();
+            int h = getHeight();
+
+            // 1. Aged Wood Plank Background
+            g2.setColor(WOOD_DARKEST);
+            g2.fillRect(0, 0, w, h);
+
+            int plankHeight = 36;
+            for (int y = 0; y < h; y += plankHeight) {
+                Color c1 = ((y / plankHeight) % 2 == 0) ? new Color(34, 21, 12) : new Color(40, 25, 14);
+                g2.setColor(c1);
+                g2.fillRect(0, y, w, plankHeight - 1);
+                g2.setColor(new Color(18, 10, 6));
+                g2.drawLine(0, y + plankHeight - 1, w, y + plankHeight - 1);
+            }
+
+            // Warm tavern lantern glow
+            RadialGradientPaint lanternGlow = new RadialGradientPaint(
+                    new Point2D.Float(w / 2f, h / 2f),
+                    Math.max(w, h) * 0.55f,
+                    new float[]{0f, 0.7f, 1f},
+                    new Color[]{new Color(120, 78, 36, 95), new Color(46, 28, 16, 40), new Color(15, 9, 5, 160)}
+            );
+            g2.setPaint(lanternGlow);
+            g2.fillRect(0, 0, w, h);
+
+            // 2. Oval Rustic Gaming Table
+            int tableMarginX = Math.max(95, (int) (w * 0.08));
+            int tableMarginY = 38;
+            int tableW = w - tableMarginX * 2;
+            int tableH = h - tableMarginY * 2;
+
+            g2.setColor(new Color(10, 6, 3, 170));
+            g2.fill(new RoundRectangle2D.Double(tableMarginX + 4, tableMarginY + 8, tableW, tableH, tableH * 0.75, tableH * 0.75));
+
+            GradientPaint rimPaint = new GradientPaint(0, tableMarginY, WOOD_LIGHT, 0, tableMarginY + tableH, WOOD_DARK);
+            g2.setPaint(rimPaint);
+            g2.fill(new RoundRectangle2D.Double(tableMarginX, tableMarginY, tableW, tableH, tableH * 0.75, tableH * 0.75));
+
+            g2.setStroke(new BasicStroke(3f));
+            g2.setColor(GOLD_ANTIQUE);
+            g2.draw(new RoundRectangle2D.Double(tableMarginX, tableMarginY, tableW, tableH, tableH * 0.75, tableH * 0.75));
+
+            int rimThickness = 18;
+            int innerX = tableMarginX + rimThickness;
+            int innerY = tableMarginY + rimThickness;
+            int innerW = tableW - rimThickness * 2;
+            int innerH = tableH - rimThickness * 2;
+
+            RadialGradientPaint feltPaint = new RadialGradientPaint(
+                    new Point2D.Float(w / 2f, h / 2f),
+                    Math.max(innerW, innerH) * 0.55f,
+                    new float[]{0f, 1f},
+                    new Color[]{TABLE_SURFACE_LIGHT, TABLE_SURFACE_DARK}
+            );
+            g2.setPaint(feltPaint);
+            g2.fill(new RoundRectangle2D.Double(innerX, innerY, innerW, innerH, innerH * 0.72, innerH * 0.72));
+
+            g2.setStroke(new BasicStroke(1.5f));
+            g2.setColor(new Color(214, 174, 86, 110));
+            g2.draw(new RoundRectangle2D.Double(innerX + 4, innerY + 4, innerW - 8, innerH - 8, innerH * 0.7, innerH * 0.7));
+
+            // 3. Draw Seated Players Around the Oval Table
+            drawSeatedPlayers(g2, w, h, tableMarginX, tableMarginY, tableW, tableH);
+
+            g2.dispose();
+        }
+
+        private void drawSeatedPlayers(Graphics2D g2, int w, int h, int tx, int ty, int tw, int th) {
+            if (currentSeats.isEmpty()) {
+                return;
+            }
+
+            double cx = w / 2.0;
+            double cy = h / 2.0;
+            double rx = (tw / 2.0) - 18;
+            double ry = (th / 2.0) - 8;
+
+            int count = currentSeats.size();
+            for (int i = 0; i < count; i++) {
+                SeatVisual seat = currentSeats.get(i);
+                double angleRad;
+
+                if (i == 0) {
+                    angleRad = Math.PI / 2.0;
+                } else {
+                    double startDeg = 168.0;
+                    double endDeg = 372.0;
+                    double t = (count == 2) ? 0.5 : (double) (i - 1) / (count - 2);
+                    double deg = startDeg + t * (endDeg - startDeg);
+                    angleRad = Math.toRadians(deg);
+                }
+
+                int seatX = (int) Math.round(cx + rx * Math.cos(angleRad));
+                int seatY = (int) Math.round(cy + ry * Math.sin(angleRad));
+
+                seatX = Math.max(92, Math.min(w - 92, seatX));
+                seatY = Math.max(46, Math.min(h - 54, seatY));
+
+                paintSinglePlayerSeat(g2, seat, seatX, seatY);
+            }
+        }
+
+        private void paintSinglePlayerSeat(Graphics2D g2, SeatVisual seat, int centerX, int centerY) {
+            int avatarSize = seat.isLocal ? 56 : 50;
+            int avatarX = centerX - avatarSize / 2;
+            int avatarY = centerY - avatarSize / 2 - 10;
+
+            if (seat.isLocal) {
+                g2.setColor(new Color(235, 193, 82, 95));
+                g2.fillOval(avatarX - 5, avatarY - 5, avatarSize + 10, avatarSize + 10);
+            } else if (!seat.disconnected) {
+                g2.setColor(new Color(46, 160, 96, 70));
+                g2.fillOval(avatarX - 3, avatarY - 3, avatarSize + 6, avatarSize + 6);
+            }
+
+            PlayerAvatarIcon avatar = new PlayerAvatarIcon(seat.displayName, avatarSize, seat.isLocal, seat.disconnected);
+            avatar.paintIcon(this, g2, avatarX, avatarY);
+
+            String labelText = seat.displayName;
+            g2.setFont(new Font("SansSerif", Font.BOLD, 11));
+            FontMetrics fm = g2.getFontMetrics();
+            int pillW = Math.max(76, fm.stringWidth(labelText) + 18);
+            int pillH = 20;
+            int pillX = centerX - pillW / 2;
+            int pillY = avatarY + avatarSize - 6;
+
+            g2.setColor(WOOD_DARKEST);
+            g2.fillRoundRect(pillX, pillY, pillW, pillH, 10, 10);
+            g2.setStroke(new BasicStroke(1.5f));
+            g2.setColor(seat.isLocal ? GOLD_BRIGHT : (seat.disconnected ? BTN_CRIMSON : BRONZE_TRIM));
+            g2.drawRoundRect(pillX, pillY, pillW, pillH, 10, 10);
+
+            g2.setColor(seat.isLocal ? GOLD_BRIGHT : PARCHMENT_LIGHT);
+            int textX = pillX + (pillW - fm.stringWidth(labelText)) / 2;
+            int textY = pillY + ((pillH - fm.getHeight()) / 2) + fm.getAscent();
+            g2.drawString(labelText, textX, textY);
+
+            String statsLine = seat.statsText;
+            g2.setFont(new Font("SansSerif", Font.BOLD, 10));
+            FontMetrics sfm = g2.getFontMetrics();
+            int badgeW = Math.max(96, sfm.stringWidth(statsLine) + 14);
+            int badgeH = 18;
+            int badgeX = centerX - badgeW / 2;
+            int badgeY = pillY + pillH + 3;
+
+            g2.setColor(new Color(28, 18, 10, 220));
+            g2.fillRoundRect(badgeX, badgeY, badgeW, badgeH, 8, 8);
+            g2.setColor(new Color(148, 108, 52, 180));
+            g2.drawRoundRect(badgeX, badgeY, badgeW, badgeH, 8, 8);
+
+            g2.setColor(seat.disconnected ? new Color(240, 120, 110) : PARCHMENT_MID);
+            g2.drawString(statsLine, badgeX + (badgeW - sfm.stringWidth(statsLine)) / 2, badgeY + 13);
+
+            seat.hitBounds = new RoundRectangle2D.Double(
+                    Math.min(pillX, badgeX),
+                    avatarY,
+                    Math.max(pillW, badgeW),
+                    (badgeY + badgeH) - avatarY,
+                    12, 12
+            );
+        }
+    }
+
+    private static class SeatVisual {
+
+        final int peerId;
+        final String displayName;
+        final String statsText;
+        final boolean isLocal;
+        final boolean disconnected;
+        RoundRectangle2D hitBounds;
+
+        SeatVisual(int peerId, String displayName, String statsText, boolean isLocal, boolean disconnected) {
+            this.peerId = peerId;
+            this.displayName = displayName;
+            this.statsText = statsText;
+            this.isLocal = isLocal;
+            this.disconnected = disconnected;
+        }
     }
 
     public void start() throws Exception {
@@ -464,7 +860,7 @@ public class PeerGUI extends JFrame {
         int idx = handList.getSelectedIndex();
         if (idx < 0) {
             JOptionPane.showMessageDialog(this,
-                    "Please select a card from your private hand first.",
+                    "Please select a card from your private hand on the table first.",
                     "No Card Selected", JOptionPane.INFORMATION_MESSAGE);
             return;
         }
@@ -476,7 +872,7 @@ public class PeerGUI extends JFrame {
         Integer targetId = getSelectedSessionPeerId();
         if (targetId == null) {
             JOptionPane.showMessageDialog(this,
-                    "Select a peer row in the Mesh Ring table first.",
+                    "Select a peer row in the Mesh Ring tab (or click their seat on the table) first.",
                     "Select Target Peer", JOptionPane.INFORMATION_MESSAGE);
             return;
         }
@@ -487,7 +883,7 @@ public class PeerGUI extends JFrame {
         Integer targetId = getSelectedSessionPeerId();
         if (targetId == null) {
             JOptionPane.showMessageDialog(this,
-                    "Select a peer row in the Mesh Ring table first.",
+                    "Select a peer row in the Mesh Ring tab (or click their seat on the table) first.",
                     "Select Target Peer", JOptionPane.INFORMATION_MESSAGE);
             return;
         }
@@ -496,6 +892,23 @@ public class PeerGUI extends JFrame {
                 "Protocol violation");
         if (detail != null && !detail.isBlank()) {
             peer.sendProtocolError(targetId, "OUT_OF_PHASE", detail.trim());
+        }
+    }
+
+    private void selectPeerInTablesAndChat(int peerId, String displayName) {
+        for (int r = 0; r < sessionTableModel.getRowCount(); r++) {
+            Object val = sessionTableModel.getValueAt(r, 0);
+            if (val instanceof Integer && (Integer) val == peerId) {
+                sessionTable.setRowSelectionInterval(r, r);
+                break;
+            }
+        }
+        String item = "Peer " + peerId + " (" + displayName + ")";
+        for (int i = 0; i < chatTargetCombo.getItemCount(); i++) {
+            if (item.equals(chatTargetCombo.getItemAt(i))) {
+                chatTargetCombo.setSelectedIndex(i);
+                break;
+            }
         }
     }
 
@@ -508,11 +921,12 @@ public class PeerGUI extends JFrame {
         String target = (String) chatTargetCombo.getSelectedItem();
         if (target == null || target.startsWith("All Peers")) {
             peer.sendGroupMessage(text);
-            appendChatLine("[You → Group] " + text);
+            appendChatLine("[You -> Group] " + text);
         } else {
-            String peerIdStr = target.split(" ")[1];
+            String[] parts = target.split(" ");
+            String peerIdStr = (parts.length > 1) ? parts[1] : "0";
             peer.sendDirectMessage(peerIdStr, text);
-            appendChatLine("[You → Peer " + peerIdStr + "] " + text);
+            appendChatLine("[You -> Peer " + peerIdStr + "] " + text);
         }
         chatInputField.setText("");
     }
@@ -525,30 +939,48 @@ public class PeerGUI extends JFrame {
         return (Integer) sessionTableModel.getValueAt(row, 0);
     }
 
+    private String resolvePlayerDisplayName(int peerId) {
+        if (peerId == peer.getLocalManifestPeerId()) {
+            return peer.getDisplayName() + " (You)";
+        }
+        if (peer.getSessionManager() != null) {
+            PeerSession s = peer.getSessionManager().getSession(String.valueOf(peerId));
+            if (s != null && s.getDisplayName() != null && !s.getDisplayName().isBlank()) {
+                return s.getDisplayName();
+            }
+        }
+        return "Peer #" + peerId;
+    }
+
     private void refreshUiState() {
         int localId = peer.getLocalManifestPeerId();
         RingAssignment ring = peer.getRingAssignment();
         DraftManager draft = peer.getDraftManager();
 
         // Top Header & Phase Badge
+        String phaseStr = (draft != null && draft.getPhase() != null) ? String.valueOf(draft.getPhase()) : "LOBBY";
+        int turnNum = (draft != null) ? draft.getCurrentTurn() : 0;
+
         String phaseText = (localId < 0)
                 ? "LOBBY"
-                : ("AGE " + peer.getCurrentAge() + " • " + draft.getPhase());
-        headerTitleLabel.setText("Peer: " + peer.getDisplayName()
-                + (localId > 0 ? " (ID #" + localId + ")" : "")
-                + "  •  Room: " + roomCode
-                + "  •  UDP :" + peer.getGamePort());
+                : ("AGE " + peer.getCurrentAge() + " \u2022 " + phaseStr);
+        headerPlayerLabel.setText(peer.getDisplayName()
+                + (localId > 0 ? " (#" + localId + ")" : "")
+                + "  \u2022  Room: " + roomCode
+                + "  \u2022  UDP :" + peer.getGamePort());
         headerPhaseBadge.setText(" " + phaseText + " ");
 
         // Lobby Roster
         rosterTableModel.setRowCount(0);
-        for (PeerInfo info : peer.getLobbyManager().getAllPeers()) {
-            String shortId = info.getLobbyPeerId().substring(0, Math.min(8, info.getLobbyPeerId().length()));
-            rosterTableModel.addRow(new Object[]{
-                info.getDisplayName(),
-                shortId + "...",
-                info.getAddress().getHostAddress() + ":" + info.getPort()
-            });
+        if (peer.getLobbyManager() != null) {
+            for (PeerInfo info : peer.getLobbyManager().getAllPeers()) {
+                String shortId = info.getLobbyPeerId().substring(0, Math.min(8, info.getLobbyPeerId().length()));
+                rosterTableModel.addRow(new Object[]{
+                    info.getDisplayName(),
+                    shortId + "...",
+                    info.getAddress().getHostAddress() + ":" + info.getPort()
+                });
+            }
         }
 
         // Mesh Sessions
@@ -561,99 +993,71 @@ public class PeerGUI extends JFrame {
 
         int rowToSelect = -1;
         int rowIdx = 0;
-        for (PeerSession s : peer.getSessionManager().getAllSessions()) {
-            String wonder = (s.getWonderBoard() != null)
-                    ? s.getWonderBoard() + " (" + s.getWonderSide() + ")"
-                    : "Pending...";
-            String status = s.isDisconnected()
-                    ? "DISCONNECTED"
-                    : (s.isHandshakeComplete() ? "CONNECTED" : "HANDSHAKE");
+        if (peer.getSessionManager() != null) {
+            for (PeerSession s : peer.getSessionManager().getAllSessions()) {
+                String wonder = (s.getWonderBoard() != null)
+                        ? s.getWonderBoard() + " (" + s.getWonderSide() + ")"
+                        : "Pending...";
+                String status = s.isDisconnected()
+                        ? "DISCONNECTED"
+                        : (s.isHandshakeComplete() ? "CONNECTED" : "HANDSHAKE");
 
-            sessionTableModel.addRow(new Object[]{
-                s.getManifestPeerId(),
-                s.getDisplayName(),
-                s.getSeat() >= 0 ? s.getSeat() : "-",
-                wonder,
-                status
-            });
+                sessionTableModel.addRow(new Object[]{
+                    s.getManifestPeerId(),
+                    s.getDisplayName(),
+                    s.getSeat() >= 0 ? s.getSeat() : "-",
+                    wonder,
+                    status
+                });
 
-            if (!s.isDisconnected()) {
-                chatModel.addElement("Peer " + s.getManifestPeerId() + " (" + s.getDisplayName() + ")");
+                if (!s.isDisconnected()) {
+                    chatModel.addElement("Peer " + s.getManifestPeerId() + " (" + s.getDisplayName() + ")");
+                }
+                if (selectedId != null && selectedId == s.getManifestPeerId()) {
+                    rowToSelect = rowIdx;
+                }
+                rowIdx++;
             }
-            if (selectedId != null && selectedId == s.getManifestPeerId()) {
-                rowToSelect = rowIdx;
-            }
-            rowIdx++;
         }
 
         if (rowToSelect >= 0) {
             sessionTable.setRowSelectionInterval(rowToSelect, rowToSelect);
         }
-        // Only replace the dropdown model when the available peers change.
-// Replacing it every refresh causes the popup to close repeatedly.
-        boolean chatTargetsChanged =
-                chatTargetCombo.getItemCount() != chatModel.getSize();
-
-        if (!chatTargetsChanged) {
-            for (int i = 0; i < chatModel.getSize(); i++) {
-                if (!chatTargetCombo.getItemAt(i).equals(chatModel.getElementAt(i))) {
-                    chatTargetsChanged = true;
-                    break;
-                }
-            }
-        }
-
-        if (chatTargetsChanged) {
-            chatTargetCombo.setModel(chatModel);
-
-            // Preserve the selected recipient if it is still available.
-            boolean previousTargetExists = false;
-
-            if (selectedChat != null) {
-                for (int i = 0; i < chatModel.getSize(); i++) {
-                    if (selectedChat.equals(chatModel.getElementAt(i))) {
-                        previousTargetExists = true;
-                        break;
-                    }
-                }
-            }
-
-            if (previousTargetExists) {
-                chatTargetCombo.setSelectedItem(selectedChat);
-            } else {
-                chatTargetCombo.setSelectedIndex(0);
-            }
+        chatTargetCombo.setModel(chatModel);
+        if (selectedChat != null) {
+            chatTargetCombo.setSelectedItem(selectedChat);
         }
 
         // Turn & Ring Status
         draftStatusLabel.setText("Age " + peer.getCurrentAge()
-                + "  •  Turn " + draft.getCurrentTurn()
-                + "  •  State: " + draft.getPhase());
+                + "  \u2022  Turn " + turnNum
+                + "  \u2022  " + phaseStr);
 
         if (ring != null) {
             ringSeatsLabel.setText("Seat #" + ring.getLocalSeat()
-                    + "   |   Left Neighbor: Peer #" + ring.getLeftNeighborPeerId()
-                    + "   |   Right Neighbor: Peer #" + ring.getRightNeighborPeerId());
+                    + " | L: " + resolvePlayerDisplayName(ring.getLeftNeighborPeerId())
+                    + " | R: " + resolvePlayerDisplayName(ring.getRightNeighborPeerId()));
         }
 
         // Wonder Showcase & Local Player Stats
         WonderBoard myWonder = peer.getLocalWonderBoard();
-        PlayerState myState = (localId > 0) ? peer.getGameManager().getPlayerState(localId) : null;
+        GameManager gm = peer.getGameManager();
+        PlayerState myState = (gm != null && localId > 0) ? gm.getPlayerState(localId) : null;
         int completedStages = (myState != null) ? myState.getCompletedWonderStages() : 0;
 
         if (myWonder != null) {
-            wonderHeaderLabel.setText("🏛 " + myWonder.getBoardName()
-                    + " (Side " + myWonder.getSide() + ")  —  Produces: "
+            wonderHeaderLabel.setText("\u2655 " + myWonder.getBoardName()
+                    + " (Side " + myWonder.getSide() + ")  \u2022  Starting Resource: "
                     + myWonder.getStartingResource());
 
             StringBuilder stagesSummary = new StringBuilder("<html>");
             for (WonderStage st : myWonder.getStages()) {
                 boolean done = st.getStageIndex() <= completedStages;
-                stagesSummary.append(done ? "<font color='#168258'><b>[✔ Stage " : "<font color='#4B5563'>[Stage ")
+                stagesSummary.append(done ? "<font color='#1F7A44'><b>[\u2714 Stage " : "<font color='#5C4630'>[Stage ")
                         .append(st.getStageIndex())
                         .append(": ")
                         .append(formatCost(st.getResourceCost()))
-                        .append(" → ")
+                        .append(" \u2192 ")
                         .append(st.getEffectText())
                         .append(done ? "]</b></font>  " : "]</font>  ");
             }
@@ -662,13 +1066,19 @@ public class PeerGUI extends JFrame {
         }
 
         if (myState != null) {
-            localStatsLabel.setText("Coins: " + myState.getCoins()
-                    + "   |   Military VP: " + myState.getMilitaryScore()
-                    + "   |   Wonder Stages: " + myState.getCompletedWonderStages());
+            headerCoinsPill.setText("\u25C6 " + myState.getCoins() + " Coins");
+            headerMilitaryPill.setText("\u2694 " + myState.getMilitaryScore() + " Mil VP");
+            headerStagesPill.setText("\u25B2 " + myState.getCompletedWonderStages() + " Stages");
         }
 
-        // Hand list (preserve selection if contents unchanged)
+        // Update Tabletop Seats
+        updateTabletopSeats(localId, ring);
+
+        // Private Hand list
         List<String> hand = peer.getCurrentHand();
+        if (hand == null) {
+            hand = List.of();
+        }
         if (handListModel.size() != hand.size()) {
             handListModel.clear();
             for (int i = 0; i < hand.size(); i++) {
@@ -685,20 +1095,311 @@ public class PeerGUI extends JFrame {
 
         // Public Tableaux + Live VP Estimate
         tableauTableModel.setRowCount(0);
-        for (Map.Entry<Integer, PlayerState> entry : peer.getGameManager().getAllPlayerStates().entrySet()) {
-            PlayerState ps = entry.getValue();
-            WonderBoard boardForPeer = peer.getWonderBoardForPeer(ps.getPeerId());
-            GameManager.ScoreBreakdown sb = peer.getGameManager().computeScoreBreakdown(ps.getPeerId(), boardForPeer);
+        if (gm != null) {
+            for (Map.Entry<Integer, PlayerState> entry : gm.getAllPlayerStates().entrySet()) {
+                PlayerState ps = entry.getValue();
+                WonderBoard boardForPeer = peer.getWonderBoardForPeer(ps.getPeerId());
+                GameManager.ScoreBreakdown sb = gm.computeScoreBreakdown(ps.getPeerId(), boardForPeer);
 
-            tableauTableModel.addRow(new Object[]{
-                "Peer #" + ps.getPeerId() + (ps.getPeerId() == localId ? " (You)" : ""),
-                ps.getCoins(),
-                ps.getMilitaryScore(),
-                ps.getCompletedWonderStages(),
-                sb.total() + " VP",
-                ps.getBuiltCards().isEmpty() ? "None yet" : String.join(", ", ps.getBuiltCards())
-            });
+                tableauTableModel.addRow(new Object[]{
+                    resolvePlayerDisplayName(ps.getPeerId()),
+                    ps.getCoins(),
+                    ps.getMilitaryScore(),
+                    ps.getCompletedWonderStages(),
+                    sb.total() + " VP",
+                    ps.getBuiltCards().isEmpty() ? "None yet" : String.join(", ", ps.getBuiltCards())
+                });
+            }
         }
+
+        // Check if ScoringManager has finished the game and show the Winner Screen automatically
+        ScoringManager sm = resolveScoringManager();
+        if (sm != null && sm.isGameEnded() && !winnerDialogShown) {
+            winnerDialogShown = true;
+            showWinnerDialog(false);
+        }
+    }
+
+    private void updateTabletopSeats(int localId, RingAssignment ring) {
+        List<SeatVisual> seats = new ArrayList<>();
+        GameManager gm = peer.getGameManager();
+
+        if (ring != null && !ring.getRingOrder().isEmpty()) {
+            List<Integer> order = ring.getRingOrder();
+            int n = order.size();
+            int localIdx = order.indexOf(localId);
+            if (localIdx < 0) {
+                localIdx = 0;
+            }
+
+            for (int offset = 0; offset < n; offset++) {
+                int idx = (offset == 0) ? localIdx : (localIdx - offset + n) % n;
+                int pid = order.get(idx);
+                boolean isLocal = (pid == localId);
+                PeerSession session = (!isLocal && peer.getSessionManager() != null)
+                        ? peer.getSessionManager().getSession(String.valueOf(pid))
+                        : null;
+                boolean disconnected = session != null && session.isDisconnected();
+
+                PlayerState ps = (gm != null) ? gm.getPlayerState(pid) : null;
+                WonderBoard wb = peer.getWonderBoardForPeer(pid);
+                String wonderShort = (wb != null) ? wb.getBoardName() : "Wonder";
+                int coins = (ps != null) ? ps.getCoins() : 3;
+                int mil = (ps != null) ? ps.getMilitaryScore() : 0;
+                int stg = (ps != null) ? ps.getCompletedWonderStages() : 0;
+
+                String stats = disconnected
+                        ? "DISCONNECTED"
+                        : ("\u25C6" + coins + "  \u2694" + mil + "  \u25B2" + stg + " (" + wonderShort + ")");
+
+                seats.add(new SeatVisual(
+                        pid,
+                        resolvePlayerDisplayName(pid),
+                        stats,
+                        isLocal,
+                        disconnected
+                ));
+            }
+        } else {
+            seats.add(new SeatVisual(-1, peer.getDisplayName() + " (You)", "LOBBY \u2022 READY", true, false));
+            if (peer.getLobbyManager() != null) {
+                for (PeerInfo info : peer.getLobbyManager().getAllPeers()) {
+                    if (info.getDisplayName().equals(peer.getDisplayName())
+                            && info.getPort() == peer.getGamePort()) {
+                        continue;
+                    }
+                    seats.add(new SeatVisual(-1, info.getDisplayName(), "LOBBY \u2022 :" + info.getPort(), false, false));
+                }
+            }
+        }
+
+        tabletopPanel.updateSeats(seats);
+    }
+
+    /**
+     * Displays the Rustic Victory / Final Standings Screen with the winner's
+     * circular first-letter avatar, full name, and complete 7-category score
+     * table.
+     */
+    private void showWinnerDialog(boolean manualTrigger) {
+        ScoringManager sm = resolveScoringManager();
+        if (sm == null || sm.getVerifiedReports().isEmpty()) {
+            if (manualTrigger) {
+                JOptionPane.showMessageDialog(
+                        this,
+                        "Final scores are not ready yet.\nComplete Age III (or broadcast /score) to trigger end-game scoring.",
+                        "Game Still In Progress",
+                        JOptionPane.INFORMATION_MESSAGE
+                );
+            }
+            return;
+        }
+
+        Map<Integer, GameManager.ScoreBreakdown> reports = sm.getVerifiedReports();
+        List<Integer> rankedIds = new ArrayList<>(reports.keySet());
+        rankedIds.sort(Comparator
+                .comparingInt((Integer pid) -> reports.get(pid).total())
+                .thenComparingInt(pid -> {
+                    PlayerState ps = peer.getGameManager().getPlayerState(pid);
+                    return ps != null ? ps.getCoins() : 0;
+                })
+                .reversed()
+        );
+
+        int winnerPeerId = rankedIds.get(0);
+        GameManager.ScoreBreakdown winnerBreakdown = reports.get(winnerPeerId);
+        String winnerName = resolvePlayerDisplayName(winnerPeerId);
+        boolean localWon = (winnerPeerId == peer.getLocalManifestPeerId());
+
+        JDialog dialog = new JDialog(this, "7 Wonders Duel - Final Victory Standings", true);
+        dialog.setSize(780, 520);
+        dialog.setLocationRelativeTo(this);
+
+        JPanel root = new JPanel(new BorderLayout(12, 12)) {
+            @Override
+            protected void paintComponent(Graphics g) {
+                super.paintComponent(g);
+                Graphics2D g2 = (Graphics2D) g.create();
+                GradientPaint gp = new GradientPaint(0, 0, WOOD_DARK, 0, getHeight(), WOOD_DARKEST);
+                g2.setPaint(gp);
+                g2.fillRect(0, 0, getWidth(), getHeight());
+                g2.setStroke(new BasicStroke(3f));
+                g2.setColor(GOLD_BRIGHT);
+                g2.drawRect(1, 1, getWidth() - 3, getHeight() - 3);
+                g2.dispose();
+            }
+        };
+        root.setBorder(new EmptyBorder(16, 18, 16, 18));
+
+        // 1. Top Winner Spotlight Banner
+        JPanel spotlight = new JPanel(new BorderLayout(14, 6)) {
+            @Override
+            protected void paintComponent(Graphics g) {
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                GradientPaint gp = new GradientPaint(0, 0, PARCHMENT_LIGHT, 0, getHeight(), PARCHMENT_MID);
+                g2.setPaint(gp);
+                g2.fillRoundRect(0, 0, getWidth() - 1, getHeight() - 1, 16, 16);
+                g2.setStroke(new BasicStroke(2.5f));
+                g2.setColor(GOLD_BRIGHT);
+                g2.drawRoundRect(1, 1, getWidth() - 3, getHeight() - 3, 16, 16);
+                g2.dispose();
+            }
+        };
+        spotlight.setOpaque(false);
+        spotlight.setBorder(new EmptyBorder(14, 18, 14, 18));
+
+        JLabel winnerAvatar = new JLabel(new PlayerAvatarIcon(winnerName, 74, true, false));
+        spotlight.add(winnerAvatar, BorderLayout.WEST);
+
+        JPanel winnerTextPanel = new JPanel();
+        winnerTextPanel.setOpaque(false);
+        winnerTextPanel.setLayout(new BoxLayout(winnerTextPanel, BoxLayout.Y_AXIS));
+
+        JLabel crownHeadline = new JLabel(localWon
+                ? "\u2605 VICTORY! YOU RULE THE ANCIENT WORLD! \u2605"
+                : "\u2605 GRAND ARCHITECT WINNER \u2605");
+        crownHeadline.setFont(new Font("Serif", Font.BOLD, 16));
+        crownHeadline.setForeground(new Color(148, 86, 12));
+
+        JLabel winnerNameLabel = new JLabel(winnerName);
+        winnerNameLabel.setFont(new Font("Serif", Font.BOLD, 26));
+        winnerNameLabel.setForeground(INK_PRIMARY);
+
+        PlayerState winnerState = peer.getGameManager().getPlayerState(winnerPeerId);
+        int winnerCoins = (winnerState != null) ? winnerState.getCoins() : 0;
+        String summaryText = (sm.getWinnerSummary() != null && !sm.getWinnerSummary().isBlank())
+                ? sm.getWinnerSummary()
+                : ("Total Victory Points: " + winnerBreakdown.total() + " VP  \u2022  Treasury: " + winnerCoins + " Coins");
+
+        JLabel winnerStatsLabel = new JLabel(summaryText);
+        winnerStatsLabel.setFont(new Font("SansSerif", Font.BOLD, 13));
+        winnerStatsLabel.setForeground(INK_MUTED);
+
+        winnerTextPanel.add(crownHeadline);
+        winnerTextPanel.add(Box.createVerticalStrut(3));
+        winnerTextPanel.add(winnerNameLabel);
+        winnerTextPanel.add(Box.createVerticalStrut(4));
+        winnerTextPanel.add(winnerStatsLabel);
+        spotlight.add(winnerTextPanel, BorderLayout.CENTER);
+
+        JPanel vpBadge = new JPanel(new GridBagLayout()) {
+            @Override
+            protected void paintComponent(Graphics g) {
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                g2.setColor(WOOD_DARK);
+                g2.fillRoundRect(0, 0, getWidth() - 1, getHeight() - 1, 14, 14);
+                g2.setColor(GOLD_BRIGHT);
+                g2.drawRoundRect(0, 0, getWidth() - 1, getHeight() - 1, 14, 14);
+                g2.dispose();
+            }
+        };
+        vpBadge.setOpaque(false);
+        vpBadge.setPreferredSize(new Dimension(112, 76));
+        JLabel vpLabel = new JLabel("<html><center><font size='6' color='#EBC152'><b>"
+                + winnerBreakdown.total()
+                + "</b></font><br><font size='3' color='#FAF3E4'>VICTORY PTS</font></center></html>");
+        vpBadge.add(vpLabel);
+        spotlight.add(vpBadge, BorderLayout.EAST);
+
+        root.add(spotlight, BorderLayout.NORTH);
+
+        // 2. Center Full Category Breakdown Scoreboard Table
+        DefaultTableModel finalModel = new DefaultTableModel(
+                new String[]{"Rank", "Player", "Total VP", "Military", "Treasury", "Wonder", "Civilian", "Science", "Trade", "Guilds"}, 0
+        ) {
+            @Override
+            public boolean isCellEditable(int r, int c) {
+                return false;
+            }
+        };
+
+        int rank = 1;
+        for (int pid : rankedIds) {
+            GameManager.ScoreBreakdown sb = reports.get(pid);
+            String rankStr = (rank == 1) ? "#1 \u2605" : ("#" + rank);
+            finalModel.addRow(new Object[]{
+                rankStr,
+                resolvePlayerDisplayName(pid),
+                sb.total() + " VP",
+                sb.military(),
+                sb.coins(),
+                sb.wonders(),
+                sb.civilian(),
+                sb.science(),
+                sb.commercial(),
+                sb.guilds()
+            });
+            rank++;
+        }
+
+        JTable finalTable = new JTable(finalModel);
+        styleRusticTable(finalTable);
+        finalTable.setRowHeight(34);
+        finalTable.getColumnModel().getColumn(0).setMaxWidth(62);
+        finalTable.getColumnModel().getColumn(1).setPreferredWidth(155);
+        finalTable.getColumnModel().getColumn(1).setCellRenderer(new PlayerCellRenderer());
+        finalTable.getColumnModel().getColumn(2).setPreferredWidth(76);
+
+        JPanel tableCard = new JPanel(new BorderLayout(6, 6));
+        tableCard.setBackground(PARCHMENT_LIGHT);
+        TitledBorder tb = BorderFactory.createTitledBorder(
+                new LineBorder(GOLD_ANTIQUE, 1, true),
+                " Final Civilization Score Breakdown "
+        );
+        tb.setTitleFont(new Font("Serif", Font.BOLD, 13));
+        tb.setTitleColor(INK_PRIMARY);
+        tableCard.setBorder(BorderFactory.createCompoundBorder(tb, new EmptyBorder(6, 8, 8, 8)));
+        tableCard.add(wrapRusticScrollPane(finalTable), BorderLayout.CENTER);
+
+        root.add(tableCard, BorderLayout.CENTER);
+
+        // 3. Bottom Action Buttons
+        JPanel bottomButtons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 10, 0));
+        bottomButtons.setOpaque(false);
+
+        JButton returnBtn = createRusticButton("Return to Table", BTN_GOLD, Color.WHITE, 12);
+        returnBtn.addActionListener(e -> dialog.dispose());
+
+        JButton exitBtn = createRusticButton("Leave Table & Quit", BTN_CRIMSON, Color.WHITE, 12);
+        exitBtn.addActionListener(e -> {
+            dialog.dispose();
+            if (refreshTimer != null) {
+                refreshTimer.stop();
+            }
+            peer.stop();
+            dispose();
+            System.exit(0);
+        });
+
+        bottomButtons.add(returnBtn);
+        bottomButtons.add(exitBtn);
+        root.add(bottomButtons, BorderLayout.SOUTH);
+
+        dialog.setContentPane(root);
+        dialog.setVisible(true);
+    }
+
+    private ScoringManager resolveScoringManager() {
+        try {
+            Method m = peer.getClass().getMethod("getScoringManager");
+            Object res = m.invoke(peer);
+            if (res instanceof ScoringManager) {
+                return (ScoringManager) res;
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            Field f = peer.getClass().getDeclaredField("scoringManager");
+            f.setAccessible(true);
+            Object res = f.get(peer);
+            if (res instanceof ScoringManager) {
+                return (ScoringManager) res;
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
     }
 
     private String formatCost(Map<ResourceType, Integer> cost) {
@@ -715,69 +1416,234 @@ public class PeerGUI extends JFrame {
         return sb.toString();
     }
 
-    // --- UI Styling Helpers ---
-    private JPanel createCardPanel(String title) {
-        JPanel panel = new JPanel(new BorderLayout(6, 6));
-        panel.setBackground(CARD_SURFACE);
-        TitledBorder tb = BorderFactory.createTitledBorder(
-                new LineBorder(BORDER_SUBTLE, 1, true),
-                " " + title + " "
-        );
-        tb.setTitleFont(new Font("SansSerif", Font.BOLD, 12));
-        tb.setTitleColor(NAVY_DARK);
-        panel.setBorder(BorderFactory.createCompoundBorder(tb, new EmptyBorder(6, 8, 8, 8)));
-        return panel;
+    // --- Rustic UI Styling Helpers ---
+    private JLabel createStatCapsule(String text, Color textColor) {
+        JLabel pill = new JLabel(text);
+        pill.setOpaque(true);
+        pill.setBackground(WOOD_DARKEST);
+        pill.setForeground(textColor);
+        pill.setFont(new Font("SansSerif", Font.BOLD, 12));
+        pill.setBorder(BorderFactory.createCompoundBorder(
+                new LineBorder(BRONZE_TRIM, 1, true),
+                new EmptyBorder(3, 9, 3, 9)
+        ));
+        return pill;
     }
 
-    private JScrollPane wrapScrollPane(Component comp) {
+    private JComponent createVerticalDivider() {
+        JPanel div = new JPanel();
+        div.setPreferredSize(new Dimension(2, 24));
+        div.setBackground(BRONZE_TRIM);
+        return div;
+    }
+
+    private JScrollPane wrapRusticScrollPane(Component comp) {
         JScrollPane sp = new JScrollPane(comp);
-        sp.setBorder(new LineBorder(BORDER_SUBTLE, 1));
+        sp.setBorder(new LineBorder(BRONZE_TRIM, 1));
         return sp;
     }
 
-    private void styleTable(JTable table) {
-        table.setRowHeight(25);
+    private void styleRusticTable(JTable table) {
+        table.setRowHeight(29);
         table.setFont(new Font("SansSerif", Font.PLAIN, 12));
-        table.setGridColor(new Color(234, 238, 244));
-        table.setSelectionBackground(new Color(219, 234, 254));
-        table.setSelectionForeground(NAVY_DARK);
+        table.setBackground(PARCHMENT_LIGHT);
+        table.setForeground(INK_PRIMARY);
+        table.setGridColor(PARCHMENT_DARK);
+        table.setSelectionBackground(new Color(224, 198, 134));
+        table.setSelectionForeground(INK_PRIMARY);
+
         JTableHeader header = table.getTableHeader();
-        header.setFont(new Font("SansSerif", Font.BOLD, 12));
-        header.setBackground(new Color(241, 245, 249));
-        header.setForeground(NAVY_DARK);
-    }
-
-    private JButton createStyledButton(String text, Color bg, Color fg) {
-        JButton btn = new JButton(text);
-        btn.setFont(new Font("SansSerif", Font.BOLD, 12));
-        btn.setBackground(bg);
-        btn.setForeground(fg);
-        btn.setFocusPainted(false);
-        btn.setOpaque(true);
-        btn.setBorderPainted(false);
-        btn.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-        btn.setBorder(new EmptyBorder(7, 14, 7, 14));
-
-        Color hover = bg.darker();
-        btn.addMouseListener(new MouseAdapter() {
+        header.setUI(new BasicTableHeaderUI());
+        header.setReorderingAllowed(false);
+        header.setDefaultRenderer(new DefaultTableCellRenderer() {
             @Override
-            public void mouseEntered(MouseEvent e) {
-                btn.setBackground(hover);
-            }
-
-            @Override
-            public void mouseExited(MouseEvent e) {
-                btn.setBackground(bg);
+            public Component getTableCellRendererComponent(
+                    JTable tbl, Object value, boolean isSelected, boolean hasFocus, int row, int column) {
+                JLabel lbl = (JLabel) super.getTableCellRendererComponent(
+                        tbl, value, isSelected, hasFocus, row, column);
+                lbl.setOpaque(true);
+                lbl.setBackground(WOOD_MEDIUM);
+                lbl.setForeground(GOLD_BRIGHT);
+                lbl.setFont(new Font("Serif", Font.BOLD, 12));
+                lbl.setHorizontalAlignment(column == 0 ? SwingConstants.LEFT : SwingConstants.CENTER);
+                lbl.setBorder(BorderFactory.createCompoundBorder(
+                        BorderFactory.createMatteBorder(0, 0, 1, 1, BRONZE_TRIM),
+                        new EmptyBorder(4, 6, 4, 6)
+                ));
+                return lbl;
             }
         });
+    }
+
+    /**
+     * Custom-painted rustic button that keeps its rich color fill on Windows,
+     * macOS, and Linux instead of being overridden by the OS Look & Feel.
+     */
+    private JButton createRusticButton(String text, Color bg, Color fg, int fontSize) {
+        JButton btn = new JButton(text) {
+            @Override
+            protected void paintComponent(Graphics g) {
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+
+                Color base = isEnabled() ? bg : BTN_IRON;
+                Color top = getModel().isPressed()
+                        ? base.darker()
+                        : (getModel().isRollover() ? base.brighter() : base);
+                Color bot = base.darker();
+
+                GradientPaint gp = new GradientPaint(0, 0, top, 0, getHeight(), bot);
+                g2.setPaint(gp);
+                g2.fillRoundRect(0, 0, getWidth() - 1, getHeight() - 1, 10, 10);
+
+                g2.setStroke(new BasicStroke(1.4f));
+                g2.setColor(GOLD_BRIGHT);
+                g2.drawRoundRect(0, 0, getWidth() - 1, getHeight() - 1, 10, 10);
+                g2.dispose();
+
+                super.paintComponent(g);
+            }
+        };
+        btn.setFont(new Font("SansSerif", Font.BOLD, fontSize));
+        btn.setForeground(fg);
+        btn.setContentAreaFilled(false);
+        btn.setOpaque(false);
+        btn.setBorderPainted(false);
+        btn.setFocusPainted(false);
+        btn.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        btn.setBorder(new EmptyBorder(6, 13, 6, 13));
+        return btn;
+    }
+
+    private JButton createBigActionButton(String title, String subtitle, Color baseColor) {
+        JButton btn = new JButton("<html><center><font size='4'><b>" + title
+                + "</b></font><br><font size='2' color='#F5ECD8'>" + subtitle + "</font></center></html>") {
+            @Override
+            protected void paintComponent(Graphics g) {
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                Color top = getModel().isPressed()
+                        ? baseColor.darker()
+                        : (getModel().isRollover() ? baseColor.brighter() : baseColor);
+                Color bot = baseColor.darker();
+                GradientPaint gp = new GradientPaint(0, 0, top, 0, getHeight(), bot);
+                g2.setPaint(gp);
+                g2.fillRoundRect(0, 0, getWidth() - 1, getHeight() - 1, 14, 14);
+
+                g2.setStroke(new BasicStroke(2f));
+                g2.setColor(GOLD_BRIGHT);
+                g2.drawRoundRect(1, 1, getWidth() - 3, getHeight() - 3, 14, 14);
+                g2.dispose();
+                super.paintComponent(g);
+            }
+        };
+        btn.setForeground(Color.WHITE);
+        btn.setContentAreaFilled(false);
+        btn.setOpaque(false);
+        btn.setFocusPainted(false);
+        btn.setBorderPainted(false);
+        btn.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        btn.setBorder(new EmptyBorder(8, 10, 8, 10));
         return btn;
     }
 
     /**
-     * Renders each card in the player's hand with a color-coded left stripe
-     * matching its 7WD card color.
+     * Circular rustic medallion avatar displaying the first letter of a
+     * player's name.
      */
-    private static class CardHandRenderer extends DefaultListCellRenderer {
+    private static class PlayerAvatarIcon implements Icon {
+
+        private static final Color[] RUSTIC_PALETTE = {
+            new Color(148, 56, 38),
+            new Color(38, 104, 68),
+            new Color(44, 82, 130),
+            new Color(156, 102, 28),
+            new Color(108, 48, 124),
+            new Color(34, 108, 114),
+            new Color(138, 42, 68)
+        };
+
+        private final String initial;
+        private final Color baseColor;
+        private final int size;
+        private final boolean highlightGold;
+        private final boolean grayscale;
+
+        public PlayerAvatarIcon(String displayName, int size, boolean highlightGold) {
+            this(displayName, size, highlightGold, false);
+        }
+
+        public PlayerAvatarIcon(String displayName, int size, boolean highlightGold, boolean grayscale) {
+            String clean = (displayName == null) ? "" : displayName.replace("(You)", "").trim();
+            this.initial = clean.isEmpty() ? "?" : clean.substring(0, 1).toUpperCase();
+            int hash = Math.abs(clean.hashCode());
+            this.baseColor = grayscale ? new Color(90, 84, 78) : RUSTIC_PALETTE[hash % RUSTIC_PALETTE.length];
+            this.size = size;
+            this.highlightGold = highlightGold;
+            this.grayscale = grayscale;
+        }
+
+        @Override
+        public void paintIcon(Component c, Graphics g, int x, int y) {
+            Graphics2D g2 = (Graphics2D) g.create();
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+
+            g2.setColor(new Color(12, 8, 4, 150));
+            g2.fillOval(x + 1, y + 2, size, size);
+
+            RadialGradientPaint rgp = new RadialGradientPaint(
+                    new Point2D.Float(x + size * 0.35f, y + size * 0.3f),
+                    size * 0.75f,
+                    new float[]{0f, 1f},
+                    new Color[]{baseColor.brighter(), baseColor.darker()}
+            );
+            g2.setPaint(rgp);
+            g2.fill(new Ellipse2D.Double(x, y, size, size));
+
+            g2.setStroke(new BasicStroke(highlightGold ? 2.4f : 1.6f));
+            g2.setColor(highlightGold ? GOLD_BRIGHT : (grayscale ? Color.GRAY : GOLD_ANTIQUE));
+            g2.draw(new Ellipse2D.Double(x + 0.5, y + 0.5, size - 1, size - 1));
+
+            g2.setColor(PARCHMENT_LIGHT);
+            g2.setFont(new Font("Serif", Font.BOLD, Math.max(12, (int) (size * 0.54))));
+            FontMetrics fm = g2.getFontMetrics();
+            int textX = x + (size - fm.stringWidth(initial)) / 2;
+            int textY = y + ((size - fm.getHeight()) / 2) + fm.getAscent();
+            g2.drawString(initial, textX, textY);
+
+            g2.dispose();
+        }
+
+        @Override
+        public int getIconWidth() {
+            return size;
+        }
+
+        @Override
+        public int getIconHeight() {
+            return size;
+        }
+    }
+
+    private static class PlayerCellRenderer extends DefaultTableCellRenderer {
+
+        @Override
+        public Component getTableCellRendererComponent(
+                JTable table, Object value, boolean isSelected, boolean hasFocus, int row, int column) {
+            JLabel label = (JLabel) super.getTableCellRendererComponent(
+                    table, value, isSelected, hasFocus, row, column);
+            String name = (value == null) ? "?" : String.valueOf(value);
+            boolean isYou = name.contains("(You)");
+            label.setText(name);
+            label.setIcon(new PlayerAvatarIcon(name, 22, isYou));
+            label.setIconTextGap(8);
+            label.setFont(new Font("SansSerif", Font.BOLD, 12));
+            return label;
+        }
+    }
+
+    private static class RusticCardHandRenderer extends DefaultListCellRenderer {
 
         @Override
         public Component getListCellRendererComponent(
@@ -787,17 +1653,17 @@ public class PeerGUI extends JFrame {
             String text = String.valueOf(value);
             Color stripe = resolveCardColor(text);
 
-            label.setFont(new Font("SansSerif", isSelected ? Font.BOLD : Font.PLAIN, 13));
+            label.setFont(new Font("SansSerif", isSelected ? Font.BOLD : Font.PLAIN, 12));
             label.setBorder(BorderFactory.createCompoundBorder(
-                    BorderFactory.createMatteBorder(0, 7, 1, 0, stripe),
+                    BorderFactory.createMatteBorder(0, 8, 1, 0, stripe),
                     new EmptyBorder(4, 10, 4, 8)
             ));
             if (!isSelected) {
-                label.setBackground(index % 2 == 0 ? Color.WHITE : new Color(248, 250, 252));
-                label.setForeground(TEXT_PRIMARY);
+                label.setBackground(index % 2 == 0 ? PARCHMENT_LIGHT : PARCHMENT_MID);
+                label.setForeground(INK_PRIMARY);
             } else {
-                label.setBackground(new Color(219, 234, 254));
-                label.setForeground(NAVY_DARK);
+                label.setBackground(new Color(224, 194, 126));
+                label.setForeground(WOOD_DARKEST);
             }
             return label;
         }
@@ -805,34 +1671,30 @@ public class PeerGUI extends JFrame {
         private Color resolveCardColor(String text) {
             String upper = text.toUpperCase();
             if (upper.contains("BROWN")) {
-                return new Color(133, 77, 39);
+                return new Color(122, 68, 32);
             }
             if (upper.contains("GREY")) {
-                return new Color(120, 130, 145);
+                return new Color(116, 122, 130);
             }
             if (upper.contains("BLUE")) {
-                return new Color(37, 99, 235);
+                return new Color(36, 92, 178);
             }
             if (upper.contains("YELLOW")) {
-                return new Color(217, 155, 16);
+                return new Color(204, 146, 18);
             }
             if (upper.contains("RED")) {
-                return new Color(200, 35, 51);
+                return new Color(178, 38, 42);
             }
             if (upper.contains("GREEN")) {
-                return new Color(22, 145, 85);
+                return new Color(30, 128, 72);
             }
             if (upper.contains("PURPLE")) {
-                return new Color(126, 58, 210);
+                return new Color(118, 52, 176);
             }
-            return GOLD_ACCENT;
+            return GOLD_ANTIQUE;
         }
     }
 
-    /**
-     * Renders CONNECTED / HANDSHAKE / DISCONNECTED status badges in the Mesh
-     * Ring table.
-     */
     private static class StatusBadgeRenderer extends DefaultTableCellRenderer {
 
         @Override
@@ -845,11 +1707,11 @@ public class PeerGUI extends JFrame {
             label.setFont(new Font("SansSerif", Font.BOLD, 11));
 
             if ("CONNECTED".equals(status)) {
-                label.setForeground(new Color(22, 130, 88));
+                label.setForeground(new Color(28, 118, 66));
             } else if ("DISCONNECTED".equals(status)) {
-                label.setForeground(new Color(185, 28, 28));
+                label.setForeground(new Color(168, 38, 34));
             } else {
-                label.setForeground(new Color(180, 110, 10));
+                label.setForeground(new Color(166, 102, 14));
             }
             return label;
         }
@@ -929,10 +1791,10 @@ public class PeerGUI extends JFrame {
                     lobbyPort = Integer.parseInt(args[3]);
                     for (int i = 4; i < args.length; i++) {
                         if ("--verbose".equalsIgnoreCase(args[i])) {
-                            verbose = true; 
-                        }else if ("--both-sides".equalsIgnoreCase(args[i])) {
-                            bothSides = true; 
-                        }else if ("--resources".equalsIgnoreCase(args[i]) && i + 1 < args.length) {
+                            verbose = true;
+                        } else if ("--both-sides".equalsIgnoreCase(args[i])) {
+                            bothSides = true;
+                        } else if ("--resources".equalsIgnoreCase(args[i]) && i + 1 < args.length) {
                             resourcesDir = args[++i];
                         }
                     }
@@ -946,15 +1808,20 @@ public class PeerGUI extends JFrame {
                     JCheckBox bothSidesBox = new JCheckBox("Include Both Wonder Sides (A & B)", false);
 
                     JPanel wrapper = new JPanel(new BorderLayout(0, 10));
-                    JLabel banner = new JLabel("  🏛 7 Wonders Duel P2P — Node Launcher");
+                    wrapper.setBackground(PARCHMENT_LIGHT);
+                    JLabel banner = new JLabel("  \u2655 7 Wonders Duel P2P - Rustic Tabletop Launcher");
                     banner.setOpaque(true);
-                    banner.setBackground(NAVY_DARK);
-                    banner.setForeground(GOLD_ACCENT);
-                    banner.setFont(new Font("SansSerif", Font.BOLD, 14));
-                    banner.setPreferredSize(new Dimension(380, 36));
+                    banner.setBackground(WOOD_DARK);
+                    banner.setForeground(GOLD_BRIGHT);
+                    banner.setFont(new Font("Serif", Font.BOLD, 15));
+                    banner.setBorder(new LineBorder(GOLD_ANTIQUE, 1));
+                    banner.setPreferredSize(new Dimension(410, 38));
                     wrapper.add(banner, BorderLayout.NORTH);
 
                     JPanel form = new JPanel(new GridLayout(7, 2, 8, 8));
+                    form.setBackground(PARCHMENT_LIGHT);
+                    verboseBox.setBackground(PARCHMENT_LIGHT);
+                    bothSidesBox.setBackground(PARCHMENT_LIGHT);
                     form.add(new JLabel("Display Name:"));
                     form.add(nameField);
                     form.add(new JLabel("Room Code:"));
