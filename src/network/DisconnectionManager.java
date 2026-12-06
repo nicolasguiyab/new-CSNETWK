@@ -84,26 +84,23 @@ public class DisconnectionManager {
     }
 
     // Reports a timeout for a peer and starts mesh-wide PING/PONG verification.
+    // Called when this peer's reliable channel to another peer
+// has independently exceeded RETRY_MAX.
     public void reportTimeout(int targetPeerId, String reason) {
-        PeerSession target = sessionManager.getSession(String.valueOf(targetPeerId));
+        PeerSession target =
+                sessionManager.getSession(String.valueOf(targetPeerId));
 
         if (target == null || target.isDisconnected()) {
-            System.out.println("[DISCONNECT] Peer " + targetPeerId + " is not available.");
             return;
         }
 
-        // Do not create another incident if this peer is already being checked.
-        if (!startPingCheck(targetPeerId)) {
-            System.out.println("[TIMEOUT IGNORED] Peer " + targetPeerId
-                    + " already has an active timeout check.");
-            return;
-        }
+        System.out.println(
+                "[CHANNEL FAILURE CONFIRMED] Peer "
+                        + targetPeerId
+                        + " | " + reason
+        );
 
-        String incidentId = java.util.UUID.randomUUID()
-                .toString().replace("-", "").substring(0, 16);
-
-        System.out.println("[TIMEOUT REPORTED] Checking reachability of Peer " + targetPeerId);
-        sendError("TIMEOUT", targetPeerId, reason, incidentId);
+        finalizeDisconnect(target);
     }
 
     // Handles incoming ERROR, PING, PONG, and DISCONNECT messages.
@@ -321,18 +318,23 @@ public class DisconnectionManager {
     }
 
     private void handleDisconnect(int senderPeerId, String payload) {
-        String action = extractStringField(payload, "action", "AGREED");
-        int targetPeerId = extractIntField(payload, "target_peer", senderPeerId);
+        PeerSession sender =
+                sessionManager.getSession(String.valueOf(senderPeerId));
 
-        if ("VOTE".equals(action)) {
-            int voterId = extractIntField(payload, "voter", senderPeerId);
-            String vote = extractStringField(payload, "vote", "DEAD");
-            boolean isDead = "DEAD".equalsIgnoreCase(vote);
-            recordVote(targetPeerId, voterId, isDead);
-            checkConsensus(targetPeerId);
-        } else if ("AGREED".equals(action)) {
-            checkConsensus(targetPeerId);
+        if (sender == null || sender.isDisconnected()) {
+            return;
         }
+
+        String reason =
+                extractStringField(payload, "reason", "UNKNOWN");
+
+        System.out.println(
+                "[DISCONNECT RECEIVED] Peer "
+                        + senderPeerId
+                        + " | Reason: " + reason
+        );
+
+        finalizeDisconnect(sender);
     }
 
     private void recordVote(int targetPeerId, int voterId, boolean isDead) {
@@ -413,12 +415,6 @@ public class DisconnectionManager {
         }
 
         target.markDisconnected();
-        String agreedPayload = String.format(
-                Locale.ROOT,
-                "{\"action\":\"AGREED\",\"target_peer\":%d}",
-                targetPeerId
-        );
-        broadcastReliable(MessageType.DISCONNECT, agreedPayload);
         System.out.println("[DISCONNECT CONSENSUS] Peer " + targetPeerId + " (" + target.getDisplayName() + ") removed from active mesh.");
         cleanupIncident(targetPeerId);
 
