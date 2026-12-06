@@ -1202,6 +1202,7 @@ public class Peer {
 
             trySendHandPass();
 
+
         } else if ("WONDER_STAGE".equals(action)) {
 
             Matcher stageMatcher = Pattern.compile(
@@ -1215,16 +1216,169 @@ public class Peer {
                 return;
             }
 
-            int stageIndex =
-                    Integer.parseInt(stageMatcher.group(1));
+            int stageIndex = Integer.parseInt(stageMatcher.group(1));
 
-            WonderBoard board =
-                    getWonderBoardForPeer(senderPeerId);
+            WonderBoard board = getWonderBoardForPeer(senderPeerId);
+
+            PlayerState buyerState =
+                    gameManager.getOrCreatePlayerState(senderPeerId);
+
+            WonderStage selectedStage = null;
+
+            if (board != null) {
+                for (WonderStage stage : board.getStages()) {
+                    if (stage.getStageIndex() == stageIndex) {
+                        selectedStage = stage;
+                        break;
+                    }
+                }
+            }
+
+            if (selectedStage == null) {
+                System.out.println("[ACTION] Wonder Stage not found.");
+                return;
+            }
+
+            Matcher resourcesMatcher = Pattern.compile(
+                    "\"resources_bought\"\\s*:\\s*\\[(.*?)\\]"
+            ).matcher(payload);
+
+            if (!resourcesMatcher.find()) {
+                System.out.println(
+                        "[ACTION] Missing resources_bought."
+                );
+                return;
+            }
+
+            String resourcesJson = resourcesMatcher.group(1);
+
+            List<TradeSettlement> settlements;
+
+            try {
+                settlements = validateTradeSettlements(
+                        resourcesJson,
+                        senderPeerId
+                );
+            } catch (IllegalArgumentException e) {
+                System.out.println(
+                        "[ACTION] Invalid trade settlement: " + e.getMessage()
+                );
+                return;
+            }
+
+            Map<ResourceType, Integer> purchasedResources =
+                    new EnumMap<>(ResourceType.class);
+
+            Pattern purchasePattern = Pattern.compile(
+                    "\\{\\s*\"from_seat\"\\s*:\\s*(\\d+)"
+                            + "\\s*,\\s*\"resource\"\\s*:\\s*\"([A-Z]+)\""
+                            + "\\s*,\\s*\"qty\"\\s*:\\s*(\\d+)\\s*\\}"
+            );
+
+            Matcher purchaseMatcher =
+                    purchasePattern.matcher(resourcesJson);
+
+            int parsedPurchases = 0;
+
+            while (purchaseMatcher.find()) {
+
+                parsedPurchases++;
+
+                int sellerSeat = Integer.parseInt(purchaseMatcher.group(1));
+
+                ResourceType resource;
+
+                try {
+                    resource = ResourceType.valueOf(purchaseMatcher.group(2));
+                } catch (IllegalArgumentException e) {
+                    System.out.println("[ACTION] Unknown purchased resource.");
+                    return;
+                }
+
+                int quantity = Integer.parseInt(purchaseMatcher.group(3));
+
+                if (quantity <= 0
+                        || sellerSeat < 0
+                        || sellerSeat >= ringAssignment.getRingOrder().size()) {
+                    System.out.println("[ACTION] Invalid resource purchase.");
+                    return;
+                }
+
+                int sellerPeerId =
+                        ringAssignment.getRingOrder().get(sellerSeat);
+
+                if (sellerPeerId == senderPeerId) {
+                    System.out.println(
+                            "[ACTION] A player cannot buy resources from themselves."
+                    );
+                    return;
+                }
+
+                purchasedResources.merge(
+                        resource,
+                        quantity,
+                        Integer::sum
+                );
+            }
+
+            if (settlements.size() != parsedPurchases) {
+                System.out.println(
+                        "[ACTION] Trade settlement count does not match purchases."
+                );
+                return;
+            }
+
+            Map<ResourceType, Integer> missingResources =
+                    buyerState.getMissingProductionResources(
+                            selectedStage.getResourceCost(),
+                            cardDatabase,
+                            board
+                    );
+
+            for (Map.Entry<ResourceType, Integer> entry
+                    : missingResources.entrySet()) {
+
+                int purchasedQuantity =
+                        purchasedResources.getOrDefault(entry.getKey(), 0);
+
+                if (purchasedQuantity < entry.getValue()) {
+                    System.out.println(
+                            "[ACTION] Purchased resources do not cover "
+                                    + "the Wonder Stage requirements."
+                    );
+                    return;
+                }
+            }
+
+            int totalTradeCost = 0;
+
+            for (TradeSettlement settlement : settlements) {
+                totalTradeCost += settlement.coins;
+            }
+
+            boolean localPeerParticipatedInTrade = false;
+
+            for (TradeSettlement settlement : settlements) {
+                if (localManifestPeerId == settlement.buyerPeerId
+                        || localManifestPeerId == settlement.sellerPeerId) {
+                    localPeerParticipatedInTrade = true;
+                    break;
+                }
+            }
+
+            if (!localPeerParticipatedInTrade
+                    && buyerState.getCoins() < totalTradeCost) {
+                System.out.println(
+                        "[ACTION] Buyer cannot afford the announced trade costs."
+                );
+                return;
+            }
 
             boolean success = gameManager.applyWonderStage(
                     senderPeerId,
                     stageIndex,
-                    board
+                    board,
+                    purchasedResources
             );
 
             if (!success) {
@@ -1232,6 +1386,34 @@ public class Peer {
                         "[GAME] Could not apply Wonder Stage announcement."
                 );
                 return;
+            }
+
+            for (TradeSettlement settlement : settlements) {
+
+                if (localManifestPeerId == settlement.buyerPeerId
+                        || localManifestPeerId == settlement.sellerPeerId) {
+                    continue;
+                }
+
+                PlayerState settlementBuyer =
+                        gameManager.getOrCreatePlayerState(
+                                settlement.buyerPeerId
+                        );
+
+                PlayerState settlementSeller =
+                        gameManager.getOrCreatePlayerState(
+                                settlement.sellerPeerId
+                        );
+
+                if (!settlementBuyer.spendCoins(settlement.coins)) {
+                    System.out.println(
+                            "[ACTION] Trade settlement failed: "
+                                    + "insufficient buyer coins."
+                    );
+                    return;
+                }
+
+                settlementSeller.addCoins(settlement.coins);
             }
 
             System.out.println(
@@ -1244,6 +1426,7 @@ public class Peer {
             processedActionAnnouncements.add(announcementKey);
 
             trySendHandPass();
+
 
         } else if ("DISCARD".equals(action)) {
 
@@ -2043,13 +2226,11 @@ public class Peer {
                     return;
                 }
 
-                boolean affordable = playerState.canAffordResources(
-                        nextStage.getResourceCost(),
-                        cardDatabase,
-                        board
-                );
+                if (!canAffordWonderStageWithTrading(
+                        playerState,
+                        nextStage,
+                        board)) {
 
-                if (!affordable) {
                     System.out.println(
                             "[WONDER] Cannot afford Wonder Stage "
                                     + nextStageIndex
@@ -2442,6 +2623,7 @@ public class Peer {
         trySendHandPass();
     }
 
+
     private void announceLocalWonderStage() {
 
         if (!validateLocalSelection()) {
@@ -2458,6 +2640,8 @@ public class Peer {
         int age = draftManager.getCurrentAge();
         int turn = draftManager.getCurrentTurn();
 
+        String cardId = selection.getCardId();
+
         PlayerState localState =
                 gameManager.getOrCreatePlayerState(localManifestPeerId);
 
@@ -2467,10 +2651,102 @@ public class Peer {
         WonderBoard board =
                 getWonderBoardForPeer(localManifestPeerId);
 
+        WonderStage selectedStage = null;
+
+        if (board != null) {
+            for (WonderStage stage : board.getStages()) {
+                if (stage.getStageIndex() == stageIndex) {
+                    selectedStage = stage;
+                    break;
+                }
+            }
+        }
+
+        if (selectedStage == null) {
+            System.out.println("[WONDER] Wonder Stage not found.");
+            return;
+        }
+
+        Map<ResourceType, Integer> missingResources =
+                localState.getMissingProductionResources(
+                        selectedStage.getResourceCost(),
+                        cardDatabase,
+                        board
+                );
+
+        if (!missingResources.isEmpty() && pendingBuild == null) {
+
+            pendingBuild = new PendingBuild(
+                    cardId,
+                    age,
+                    turn,
+                    "WONDER_STAGE",
+                    missingResources
+            );
+
+            System.out.println(
+                    "[WONDER] Missing resources: " + missingResources
+            );
+
+            System.out.println(
+                    "[WONDER] Requesting resources before completing stage."
+            );
+
+            requestResourcesForPendingBuild();
+            return;
+        }
+
+        if (pendingBuild != null
+                && (!pendingBuild.cardId.equals(cardId)
+                || pendingBuild.age != age
+                || pendingBuild.turn != turn
+                || !"WONDER_STAGE".equals(pendingBuild.action))) {
+
+            System.out.println(
+                    "[WONDER] Pending action does not match current selection."
+            );
+            return;
+        }
+
+        Map<ResourceType, Integer> purchasedResources =
+                new EnumMap<>(ResourceType.class);
+
+        StringBuilder resourcesJson = new StringBuilder();
+
+        if (pendingBuild != null) {
+            for (ResourcePurchase purchase : pendingBuild.purchases) {
+
+                purchasedResources.merge(
+                        purchase.resource,
+                        purchase.quantity,
+                        Integer::sum
+                );
+
+                int sellerSeat =
+                        ringAssignment.getSeatForPeer(purchase.sellerPeerId);
+
+                if (sellerSeat < 0) {
+                    System.out.println("[WONDER] Invalid seller seat.");
+                    return;
+                }
+
+                if (resourcesJson.length() > 0) {
+                    resourcesJson.append(",");
+                }
+
+                resourcesJson.append("{")
+                        .append("\"from_seat\":").append(sellerSeat).append(",")
+                        .append("\"resource\":\"").append(purchase.resource.name()).append("\",")
+                        .append("\"qty\":").append(purchase.quantity)
+                        .append("}");
+            }
+        }
+
         boolean success = gameManager.applyWonderStage(
                 localManifestPeerId,
                 stageIndex,
-                board
+                board,
+                purchasedResources
         );
 
         if (!success) {
@@ -2486,7 +2762,10 @@ public class Peer {
                 "{\"action\":\"WONDER_STAGE\","
                         + "\"age\":" + age + ","
                         + "\"turn\":" + turn + ","
-                        + "\"stage_index\":" + stageIndex
+                        + "\"stage_index\":" + stageIndex + ","
+                        + "\"resources_bought\":["
+                        + resourcesJson
+                        + "]"
                         + "}";
 
         broadcastActionAnnounce(payload);
@@ -2503,7 +2782,11 @@ public class Peer {
         );
 
         trySendHandPass();
+
+        pendingBuild = null;
+        currentBuildPurchases.clear();
     }
+
 
     private void announceLocalBuild() {
 
@@ -2546,6 +2829,7 @@ public class Peer {
                     cardId,
                     age,
                     turn,
+                    "BUILD",
                     missingResources
             );
 
@@ -2659,6 +2943,81 @@ public class Peer {
 
         pendingBuild = null;
         currentBuildPurchases.clear();
+    }
+
+    private boolean canAffordWonderStageWithTrading(
+            PlayerState playerState,
+            WonderStage stage,
+            WonderBoard board) {
+
+        if (playerState == null || stage == null || board == null
+                || ringAssignment == null) {
+            return false;
+        }
+
+        Map<ResourceType, Integer> missingResources =
+                playerState.getMissingProductionResources(
+                        stage.getResourceCost(),
+                        cardDatabase,
+                        board
+                );
+
+        List<Integer> ring = ringAssignment.getRingOrder();
+        int seat = ringAssignment.getSeatForPeer(localManifestPeerId);
+
+        if (seat < 0 || ring.isEmpty()) {
+            return false;
+        }
+
+        int leftPeerId = ring.get(
+                (seat - 1 + ring.size()) % ring.size()
+        );
+
+        int rightPeerId = ring.get(
+                (seat + 1) % ring.size()
+        );
+
+        PlayerState leftState = getPlayerState(leftPeerId);
+        PlayerState rightState = getPlayerState(rightPeerId);
+
+        int totalTradeCost = 0;
+
+        for (Map.Entry<ResourceType, Integer> entry
+                : missingResources.entrySet()) {
+
+            ResourceType resource = entry.getKey();
+            int required = entry.getValue();
+
+            int leftAvailable = leftState.getTradableResourceCount(
+                    resource, cardDatabase,
+                    getWonderBoardForPeer(leftPeerId)
+            );
+
+            int rightAvailable = rightState.getTradableResourceCount(
+                    resource, cardDatabase,
+                    getWonderBoardForPeer(rightPeerId)
+            );
+
+            int fromLeft = Math.min(required, leftAvailable);
+            int remaining = required - fromLeft;
+            int fromRight = Math.min(remaining, rightAvailable);
+
+            remaining -= fromRight;
+
+            if (remaining > 0) {
+                return false;
+            }
+
+            totalTradeCost += fromLeft * getTradingPriceBetween(
+                    localManifestPeerId, leftPeerId, resource
+            );
+
+            totalTradeCost += fromRight * getTradingPriceBetween(
+                    localManifestPeerId, rightPeerId, resource
+            );
+        }
+
+        return playerState.getCoins() >= totalTradeCost;
     }
 
     private PlayerState getPlayerState(int peerId) {
@@ -2781,6 +3140,7 @@ public class Peer {
         private final int turn;
 
         private final Map<ResourceType, Integer> missingResources;
+        private final String action;
         private final List<ResourcePurchase> purchases = new ArrayList<>();
         private final Set<Integer> waitingForSellers = new HashSet<>();
         private final Set<String> attemptedSellerResources = new HashSet<>();
@@ -2789,11 +3149,13 @@ public class Peer {
                 String cardId,
                 int age,
                 int turn,
+                String action,
                 Map<ResourceType, Integer> missingResources) {
 
             this.cardId = cardId;
             this.age = age;
             this.turn = turn;
+            this.action = action;
 
             this.missingResources = new EnumMap<>(ResourceType.class);
             this.missingResources.putAll(missingResources);
@@ -3318,7 +3680,14 @@ public class Peer {
                     "[TRADE] Could not contact Peer " + targetPeerId
             );
 
-            requestResourcesForPendingBuild();
+            if ("BUILD".equals(pendingBuild.action)) {
+                announceBuildFallbackDiscard();
+            } else {
+                System.out.println(
+                        "[WONDER] Required resources could not be obtained. "
+                                + "Wonder Stage was not completed."
+                );
+            }
             return;
         }
 
@@ -3870,5 +4239,116 @@ public class Peer {
         return c.getName() + "  |  Coins: " + c.getCoinCost()
                 + "  |  Cost: " + c.getResourceCost()
                 + "  |  Effect: " + c.getEffectText();
+    }
+
+    private void displayPlayers() {
+
+        if (ringAssignment == null) {
+            System.out.println("[PLAYERS] Ring assignment is not ready.");
+            return;
+        }
+
+        System.out.println("\n========== PLAYER STATUS ==========");
+
+        for (int peerId : ringAssignment.getRingOrder()) {
+
+            PlayerState player = getPlayerState(peerId);
+
+            RingAssignment.WonderAssignment wonder =
+                    ringAssignment.getWonderForPeer(peerId);
+
+            PeerSession session =
+                    sessionManager.getSession(String.valueOf(peerId));
+
+            String playerName;
+
+            if (peerId == localManifestPeerId) {
+                playerName = displayName + " (YOU)";
+            } else if (session != null) {
+                playerName = session.getDisplayName();
+            } else {
+                playerName = "Unknown";
+            }
+
+            WonderBoard board = getWonderBoardForPeer(peerId);
+
+            System.out.println("\nPeer " + peerId
+                    + " | Seat " + ringAssignment.getSeatForPeer(peerId));
+
+            System.out.println("Player: " + playerName);
+
+            if (wonder != null) {
+                System.out.println(
+                        "Wonder: " + wonder.boardName()
+                                + " (Side " + wonder.side() + ")"
+                );
+            }
+
+            System.out.println("Coins: " + player.getCoins());
+
+            Map<ResourceType, Integer> fixedProduction =
+                    player.getFixedProduction(
+                            cardDatabase,
+                            getWonderBoardForPeer(peerId)
+                    );
+
+            List<Set<ResourceType>> flexibleProduction =
+                    player.getFlexibleProduction(cardDatabase);
+
+            System.out.println(
+                    "Fixed Production: " + fixedProduction
+            );
+
+            System.out.println(
+                    "Flexible Production: "
+                            + (flexibleProduction.isEmpty()
+                            ? "None" : flexibleProduction)
+            );
+
+            System.out.println("Fixed Resource Production: "
+                    + fixedProduction);
+
+            System.out.println("Flexible Resource Production: "
+                    + (flexibleProduction.isEmpty()
+                    ? "None" : flexibleProduction));
+
+            System.out.println("Built Cards: " + player.getBuiltCards());
+
+            System.out.println("Wonder Stages: "
+                    + player.getCompletedWonderStages());
+
+            System.out.println("-----------------------------------");
+        }
+    }
+
+    private void displayHelp() {
+
+        System.out.println("\n========== AVAILABLE COMMANDS ==========");
+
+        System.out.println("\nGAME");
+        System.out.println("/start                         - Vote to start the game");
+        System.out.println("/draft start                   - Start the first draft turn");
+        System.out.println("/hand                          - Display your current hand");
+        System.out.println("/choose <number> <action>      - Select a card and action");
+        System.out.println("                                 Actions: BUILD, WONDER_STAGE, DISCARD");
+        System.out.println("/gamestate                     - Display game state");
+        System.out.println("/players                       - Display all players and their status");
+        System.out.println("/ring                          - Display seating arrangement");
+
+        System.out.println("\nNETWORK");
+        System.out.println("/roster                        - Display lobby participants");
+        System.out.println("/sessions                      - Display connected peer sessions");
+
+        System.out.println("\nCHAT");
+        System.out.println("/send <peerId> <message>       - Send a private message");
+        System.out.println("/group <message>               - Send a group message");
+
+        System.out.println("\nSETTINGS");
+        System.out.println("/verbose on                    - Enable detailed logs");
+        System.out.println("/verbose off                   - Disable detailed logs");
+        System.out.println("/help                          - Display this command list");
+        System.out.println("/quit                          - Exit the game");
+
+        System.out.println("=========================================\n");
     }
 }

@@ -51,6 +51,7 @@ public class GameManager {
         );
     }
 
+
     public PlayerState getPlayerState(int peerId) {
         return playerStates.get(peerId);
     }
@@ -211,10 +212,25 @@ public class GameManager {
         return true;
     }
 
+
     public boolean applyWonderStage(
             int peerId,
             int stageIndex,
             WonderBoard wonderBoard) {
+
+        return applyWonderStage(
+                peerId,
+                stageIndex,
+                wonderBoard,
+                Collections.emptyMap()
+        );
+    }
+
+    public boolean applyWonderStage(
+            int peerId,
+            int stageIndex,
+            WonderBoard wonderBoard,
+            Map<ResourceType, Integer> purchasedResources) {
 
         if (wonderBoard == null) {
             System.out.println("[GAME] Wonder board not found.");
@@ -249,16 +265,48 @@ public class GameManager {
             return false;
         }
 
-        if (!player.canAffordResources(
-                selectedStage.getResourceCost(),
-                cardDatabase,
-                wonderBoard)) {
+        Map<ResourceType, Integer> missingResources =
+                player.getMissingProductionResources(
+                        selectedStage.getResourceCost(),
+                        cardDatabase,
+                        wonderBoard
+                );
 
-            System.out.println(
-                    "[GAME] Peer " + peerId
-                            + " cannot afford Wonder Stage " + stageIndex
+        if (purchasedResources == null) {
+            purchasedResources = Collections.emptyMap();
+        }
+
+        for (Map.Entry<ResourceType, Integer> entry
+                : missingResources.entrySet()) {
+
+            int purchased = purchasedResources.getOrDefault(
+                    entry.getKey(), 0
             );
-            return false;
+
+            if (purchased < entry.getValue()) {
+                System.out.println(
+                        "[GAME] Insufficient " + entry.getKey()
+                                + " for Wonder Stage " + stageIndex
+                );
+                return false;
+            }
+        }
+
+        for (Map.Entry<ResourceType, Integer> entry
+                : purchasedResources.entrySet()) {
+
+            int required = missingResources.getOrDefault(
+                    entry.getKey(), 0
+            );
+
+            if (entry.getValue() < 0
+                    || entry.getValue() != required) {
+
+                System.out.println(
+                        "[GAME] Invalid purchased resource quantity."
+                );
+                return false;
+            }
         }
 
         player.incrementCompletedWonderStages();
@@ -271,6 +319,7 @@ public class GameManager {
 
         return true;
     }
+
 
     public boolean applyDiscard(int peerId) {
 
