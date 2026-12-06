@@ -1023,9 +1023,40 @@ public class PeerGUI extends JFrame {
         if (rowToSelect >= 0) {
             sessionTable.setRowSelectionInterval(rowToSelect, rowToSelect);
         }
-        chatTargetCombo.setModel(chatModel);
-        if (selectedChat != null) {
-            chatTargetCombo.setSelectedItem(selectedChat);
+        // Only replace the dropdown model when the available peers change.
+// Replacing it every refresh causes the popup to close repeatedly.
+        boolean chatTargetsChanged =
+                chatTargetCombo.getItemCount() != chatModel.getSize();
+
+        if (!chatTargetsChanged) {
+            for (int i = 0; i < chatModel.getSize(); i++) {
+                if (!chatTargetCombo.getItemAt(i).equals(chatModel.getElementAt(i))) {
+                    chatTargetsChanged = true;
+                    break;
+                }
+            }
+        }
+
+        if (chatTargetsChanged) {
+            chatTargetCombo.setModel(chatModel);
+
+            // Preserve the selected recipient if it is still available.
+            boolean previousTargetExists = false;
+
+            if (selectedChat != null) {
+                for (int i = 0; i < chatModel.getSize(); i++) {
+                    if (selectedChat.equals(chatModel.getElementAt(i))) {
+                        previousTargetExists = true;
+                        break;
+                    }
+                }
+            }
+
+            if (previousTargetExists) {
+                chatTargetCombo.setSelectedItem(selectedChat);
+            } else {
+                chatTargetCombo.setSelectedIndex(0);
+            }
         }
 
         // Turn & Ring Status
