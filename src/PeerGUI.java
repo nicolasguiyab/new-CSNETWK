@@ -656,7 +656,7 @@ public class PeerGUI extends JFrame {
         tableauTableModel.setRowCount(0);
         for (Map.Entry<Integer, PlayerState> entry : peer.getGameManager().getAllPlayerStates().entrySet()) {
             PlayerState ps = entry.getValue();
-            WonderBoard boardForPeer = (ps.getPeerId() == localId) ? myWonder : null;
+            WonderBoard boardForPeer = peer.getWonderBoardForPeer(ps.getPeerId());
             GameManager.ScoreBreakdown sb = peer.getGameManager().computeScoreBreakdown(ps.getPeerId(), boardForPeer);
 
             tableauTableModel.addRow(new Object[]{

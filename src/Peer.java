@@ -3045,7 +3045,7 @@ public class Peer {
         );
     }
 
-    private WonderBoard getWonderBoardForPeer(int peerId) {
+    public WonderBoard getWonderBoardForPeer(int peerId) {
 
         if (ringAssignment == null) {
             return null;
@@ -3408,10 +3408,14 @@ public class Peer {
                 );
 
                 System.out.println(
-                        "[TRADE] Continuing BUILD: " + pendingBuild.cardId
+                        "[TRADE] Continuing " + pendingBuild.action + ": " + pendingBuild.cardId
                 );
 
-                announceLocalBuild();
+                if ("WONDER_STAGE".equals(pendingBuild.action)) {
+                    announceLocalWonderStage();
+                } else {
+                    announceLocalBuild();
+                }
 
             } else {
 
