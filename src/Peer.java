@@ -4220,15 +4220,21 @@ public class Peer {
                                 + " did not respond after retry."
                 );
 
-                // RFC Section 7.9: Broadcast TIMEOUT incident with fresh incident_id
+                // RFC Section 7.9: Start shared TIMEOUT incident consensus.
                 String incidentId = generateRandomHex(8);
-                int offendingSeat = ringAssignment.getSeatForPeer(targetPeerId);
-                broadcastError(
-                        "TIMEOUT",
-                        offendingSeat,
-                        "Neighbor Peer " + targetPeerId + " did not respond to RESOURCE_QUERY after retry.",
-                        incidentId
-                );
+
+                if (disconnectionManager != null) {
+                    disconnectionManager.startResourceTimeoutIncident(
+                            targetPeerId,
+                            "Neighbor Peer " + targetPeerId
+                                    + " did not respond to RESOURCE_QUERY after retry.",
+                            incidentId
+                    );
+                } else {
+                    System.out.println(
+                            "[TIMEOUT INCIDENT ERROR] DisconnectionManager is unavailable."
+                    );
+                }
 
                 requestResourcesForPendingBuild();
             }

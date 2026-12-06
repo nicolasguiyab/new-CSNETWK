@@ -32,11 +32,41 @@ public class DisconnectionManager {
 
     // Tracks active timeout checks and mesh votes per target manifestPeerId.
     private final Set<Integer> checkingPeers = new HashSet<>();
+    private final Map<String, TimeoutIncident> timeoutIncidents =
+            new HashMap<>();
+
+    private final Map<Integer, Set<String>> incidentsByTarget =
+            new HashMap<>();
+
+    private final Set<String> resolvedTimeoutIncidents =
+            new HashSet<>();
     private final Set<Integer> pongReceivedFrom = new HashSet<>();
     private final Map<Integer, Set<Long>> pendingPingTimestamps = new HashMap<>();
     private final Set<Integer> votedForTarget = new HashSet<>();
     private final Map<Integer, Set<Integer>> deadVotes = new HashMap<>();
     private final Map<Integer, Set<Integer>> aliveVotes = new HashMap<>();
+
+    private static class TimeoutIncident {
+        private final int targetPeerId;
+        private final String detail;
+
+        // Peers that have reported this exact incident.
+        private final Set<Integer> reporters = new HashSet<>();
+
+        // Local PING-check state for this incident.
+        private boolean pingCheckStarted = false;
+        private int pingAttempts = 0;
+        private long lastPingTimestamp = -1L;
+        private final Set<Long> pingTimestamps = new HashSet<>();
+
+        private boolean resolvedAlive = false;
+        private boolean localReportSent = false;
+
+        private TimeoutIncident(int targetPeerId, String detail) {
+            this.targetPeerId = targetPeerId;
+            this.detail = detail;
+        }
+    }
 
     public DisconnectionManager(
             int localPeerId,
@@ -81,6 +111,320 @@ public class DisconnectionManager {
 
         System.out.println("[ERROR SENT] " + payload);
         broadcastReliableExcept(MessageType.ERROR, payload, targetPeerId);
+    }
+
+    public void startResourceTimeoutIncident(
+            int targetPeerId,
+            String detail,
+            String incidentId) {
+
+        PeerSession target =
+                sessionManager.getSession(String.valueOf(targetPeerId));
+
+        if (target == null || target.isDisconnected()) {
+            System.out.println(
+                    "[TIMEOUT INCIDENT] Target Peer "
+                            + targetPeerId + " is unavailable."
+            );
+            return;
+        }
+
+        if (incidentId == null
+                || !incidentId.matches("[0-9a-fA-F]{16}")) {
+            System.out.println(
+                    "[TIMEOUT INCIDENT] Invalid incident ID."
+            );
+            return;
+        }
+
+        if (ringAssignment == null) {
+            System.out.println(
+                    "[TIMEOUT INCIDENT] Ring assignment is unavailable."
+            );
+            return;
+        }
+
+        int offendingSeat =
+                ringAssignment.getSeatForPeer(targetPeerId);
+
+        if (offendingSeat < 0) {
+            System.out.println(
+                    "[TIMEOUT INCIDENT] Could not determine target seat."
+            );
+            return;
+        }
+
+        TimeoutIncident incident =
+                new TimeoutIncident(targetPeerId, detail);
+
+        // The originating peer is the first reporter.
+        incident.reporters.add(localPeerId);
+
+        synchronized (this) {
+            if (resolvedTimeoutIncidents.contains(incidentId)
+                    || timeoutIncidents.containsKey(incidentId)) {
+                System.out.println(
+                        "[TIMEOUT INCIDENT] Duplicate incident ignored: "
+                                + incidentId
+                );
+                return;
+            }
+
+            timeoutIncidents.put(incidentId, incident);
+
+            incidentsByTarget
+                    .computeIfAbsent(targetPeerId, k -> new HashSet<>())
+                    .add(incidentId);
+        }
+
+        String escapedDetail = detail
+                .replace("\\", "\\\\")
+                .replace("\"", "\\\"");
+
+        String payload = String.format(
+                Locale.ROOT,
+                "{\"code\":\"TIMEOUT\",\"offending_peer\":%d,"
+                        + "\"detail\":\"%s\",\"incident_id\":\"%s\"}",
+                offendingSeat,
+                escapedDetail,
+                incidentId
+        );
+
+        System.out.println(
+                "[TIMEOUT INCIDENT STARTED] Target Peer "
+                        + targetPeerId
+                        + " | Seat " + offendingSeat
+                        + " | Incident " + incidentId
+        );
+
+        // Do not send the report to the suspected unresponsive peer.
+        broadcastReliableExcept(
+                MessageType.ERROR,
+                payload,
+                targetPeerId
+        );
+    }
+
+    private void startIncidentPing(String incidentId) {
+        TimeoutIncident incident;
+
+        synchronized (this) {
+            incident = timeoutIncidents.get(incidentId);
+
+            if (incident == null
+                    || incident.pingCheckStarted
+                    || incident.resolvedAlive
+                    || incident.localReportSent) {
+                return;
+            }
+
+            incident.pingCheckStarted = true;
+            incident.pingAttempts = 1;
+        }
+
+        PeerSession target =
+                sessionManager.getSession(
+                        String.valueOf(incident.targetPeerId)
+                );
+
+        if (target == null || target.isDisconnected()) {
+            return;
+        }
+
+        long timestamp = sendPing(target);
+
+        synchronized (this) {
+            incident.lastPingTimestamp = timestamp;
+            incident.pingTimestamps.add(timestamp);
+        }
+
+        System.out.println(
+                "[INCIDENT PING] Peer " + incident.targetPeerId
+                        + " | Incident " + incidentId
+                        + " | Attempt 1/2"
+        );
+
+        timer.schedule(
+                new TimerTask() {
+                    @Override
+                    public void run() {
+                        onIncidentPingTimeout(incidentId, timestamp);
+                    }
+                },
+                PING_TIMEOUT_MS
+        );
+    }
+
+    private void onIncidentPingTimeout(
+            String incidentId,
+            long timestamp) {
+
+        TimeoutIncident incident;
+
+        synchronized (this) {
+            incident = timeoutIncidents.get(incidentId);
+
+            if (incident == null
+                    || incident.resolvedAlive
+                    || incident.lastPingTimestamp != timestamp) {
+                return;
+            }
+
+            if (incident.pingAttempts >= 2) {
+                if (incident.localReportSent) {
+                    return;
+                }
+
+                incident.localReportSent = true;
+                incident.reporters.add(localPeerId);
+            } else {
+                incident.pingAttempts = 2;
+            }
+        }
+
+        if (incident.pingAttempts == 2
+                && !incident.localReportSent) {
+
+            PeerSession target =
+                    sessionManager.getSession(
+                            String.valueOf(incident.targetPeerId)
+                    );
+
+            if (target == null || target.isDisconnected()) {
+                return;
+            }
+
+            long retryTimestamp = sendPing(target);
+
+            synchronized (this) {
+                incident.lastPingTimestamp = retryTimestamp;
+                incident.pingTimestamps.add(retryTimestamp);
+            }
+
+            System.out.println(
+                    "[INCIDENT PING RETRY] Peer "
+                            + incident.targetPeerId
+                            + " | Incident " + incidentId
+                            + " | Attempt 2/2"
+            );
+
+            timer.schedule(
+                    new TimerTask() {
+                        @Override
+                        public void run() {
+                            onIncidentPingTimeout(incidentId, retryTimestamp);
+                        }
+                    },
+                    PING_TIMEOUT_MS
+            );
+
+            return;
+        }
+
+        System.out.println(
+                "[INCIDENT PING FAILED] Peer "
+                        + incident.targetPeerId
+                        + " | Incident " + incidentId
+        );
+
+        broadcastIncidentCorroboration(incidentId, incident);
+    }
+
+    private void broadcastIncidentCorroboration(
+            String incidentId,
+            TimeoutIncident incident) {
+
+        int offendingSeat =
+                ringAssignment.getSeatForPeer(incident.targetPeerId);
+
+        String escapedDetail = incident.detail
+                .replace("\\", "\\\\")
+                .replace("\"", "\\\"");
+
+        String payload = String.format(
+                Locale.ROOT,
+                "{\"code\":\"TIMEOUT\",\"offending_peer\":%d,"
+                        + "\"detail\":\"%s\",\"incident_id\":\"%s\"}",
+                offendingSeat,
+                escapedDetail,
+                incidentId
+        );
+
+        System.out.println(
+                "[TIMEOUT CORROBORATION SENT] Target Peer "
+                        + incident.targetPeerId
+                        + " | Incident " + incidentId
+        );
+
+        broadcastReliableExcept(
+                MessageType.ERROR,
+                payload,
+                incident.targetPeerId
+        );
+
+        checkIncidentConsensus(incidentId);
+    }
+
+    private synchronized void checkIncidentConsensus(String incidentId) {
+        if (resolvedTimeoutIncidents.contains(incidentId)) {
+            return;
+        }
+
+        TimeoutIncident incident =
+                timeoutIncidents.get(incidentId);
+
+        if (incident == null || incident.resolvedAlive) {
+            return;
+        }
+
+        Set<Integer> expectedReporters = new HashSet<>();
+
+        // Include every currently live peer except the suspected target.
+        for (PeerSession session : sessionManager.getAllSessions()) {
+            int peerId = session.getManifestPeerId();
+
+            if (peerId != incident.targetPeerId
+                    && !session.isDisconnected()) {
+                expectedReporters.add(peerId);
+            }
+        }
+
+        // Include this peer exactly once.
+        if (localPeerId != incident.targetPeerId) {
+            expectedReporters.add(localPeerId);
+        }
+
+        System.out.println(
+                "[INCIDENT CONSENSUS] Target Peer "
+                        + incident.targetPeerId
+                        + " | Incident " + incidentId
+                        + " | Required reporters=" + expectedReporters
+                        + " | Received reporters=" + incident.reporters
+        );
+
+        // Every remaining live peer must independently corroborate.
+        if (!incident.reporters.containsAll(expectedReporters)) {
+            return;
+        }
+
+        PeerSession target =
+                sessionManager.getSession(
+                        String.valueOf(incident.targetPeerId)
+                );
+
+        if (target == null || target.isDisconnected()) {
+            return;
+        }
+
+        resolvedTimeoutIncidents.add(incidentId);
+
+        System.out.println(
+                "[INCIDENT CONSENSUS REACHED] Target Peer "
+                        + incident.targetPeerId
+                        + " | Incident " + incidentId
+        );
+
+        finalizeDisconnect(target);
     }
 
     // Reports a timeout for a peer and starts mesh-wide PING/PONG verification.
@@ -130,28 +474,106 @@ public class DisconnectionManager {
         return false;
     }
 
-    private void handleError(int reporterPeerId, String payload) {
+    private synchronized void handleError(int reporterPeerId, String payload) {
         String code = extractStringField(payload, "code", "UNKNOWN");
         String detail = extractStringField(payload, "detail", payload);
-        int targetPeerId = extractIntField(payload, "target_peer", -1);
 
-        if (targetPeerId == -1 && ringAssignment != null) {
-            int seat = extractIntField(payload, "offending_peer", -1);
-            List<Integer> ring = ringAssignment.getRingOrder();
-            if (seat >= 0 && seat < ring.size()) {
-                targetPeerId = ring.get(seat);
-            }
+        System.out.println(
+                "[ERROR RECEIVED] code=" + code
+                        + " from Peer " + reporterPeerId
+                        + " detail=" + detail
+        );
+
+        // Only TIMEOUT incidents with a valid incident ID
+        // participate in resource-timeout consensus.
+        if (!"TIMEOUT".equals(code)) {
+            return;
         }
 
-        System.out.println("[ERROR RECEIVED] code=" + code
-                + " from Peer " + reporterPeerId
-                + (targetPeerId != -1 ? " target=Peer " + targetPeerId : "")
-                + " detail=" + detail);
+        String incidentId =
+                extractStringField(payload, "incident_id", null);
 
-        // When another peer reports TIMEOUT, independently PING the suspected peer
-        if ("TIMEOUT".equals(code) && targetPeerId != -1 && targetPeerId != localPeerId) {
-            startPingCheck(targetPeerId);
+        if (incidentId == null
+                || !incidentId.matches("[0-9a-fA-F]{16}")) {
+            System.out.println(
+                    "[TIMEOUT INCIDENT IGNORED] Missing or invalid incident_id."
+            );
+            return;
         }
+
+        // The protocol's offending_peer field contains a seat,
+        // not a manifest peer ID.
+        int offendingSeat =
+                extractIntField(payload, "offending_peer", -1);
+
+        if (ringAssignment == null || offendingSeat < 0) {
+            System.out.println(
+                    "[TIMEOUT INCIDENT IGNORED] Ring assignment or seat is invalid."
+            );
+            return;
+        }
+
+        List<Integer> ring = ringAssignment.getRingOrder();
+
+        if (offendingSeat >= ring.size()) {
+            System.out.println(
+                    "[TIMEOUT INCIDENT IGNORED] Invalid offending seat: "
+                            + offendingSeat
+            );
+            return;
+        }
+
+        int targetPeerId = ring.get(offendingSeat);
+
+        if (targetPeerId == localPeerId
+                || targetPeerId == reporterPeerId) {
+            System.out.println(
+                    "[TIMEOUT INCIDENT IGNORED] Invalid incident target."
+            );
+            return;
+        }
+
+        PeerSession target =
+                sessionManager.getSession(String.valueOf(targetPeerId));
+
+        if (target == null || target.isDisconnected()) {
+            return;
+        }
+
+        TimeoutIncident incident =
+                timeoutIncidents.get(incidentId);
+
+        if (incident == null) {
+            incident = new TimeoutIncident(targetPeerId, detail);
+
+            timeoutIncidents.put(incidentId, incident);
+
+            incidentsByTarget
+                    .computeIfAbsent(targetPeerId, k -> new HashSet<>())
+                    .add(incidentId);
+
+        } else if (incident.targetPeerId != targetPeerId) {
+            System.out.println(
+                    "[TIMEOUT INCIDENT IGNORED] Incident ID target mismatch: "
+                            + incidentId
+            );
+            return;
+        }
+
+        boolean added = incident.reporters.add(reporterPeerId);
+
+        if (added) {
+            System.out.println(
+                    "[TIMEOUT INCIDENT RECORDED] Target Peer "
+                            + targetPeerId
+                            + " | Incident " + incidentId
+                            + " | Reporter Peer " + reporterPeerId
+                            + " | Reports=" + incident.reporters
+            );
+        }
+
+        startIncidentPing(incidentId);
+        checkIncidentConsensus(incidentId);
     }
 
     private synchronized boolean startPingCheck(int targetPeerId) {
@@ -212,7 +634,7 @@ public class DisconnectionManager {
         castVote(targetPeerId, true); // Vote DEAD
     }
 
-    private void sendPing(PeerSession target) {
+    private long sendPing(PeerSession target) {
         int peerId = target.getManifestPeerId();
         long sentAtMs = System.currentTimeMillis();
 
@@ -232,6 +654,8 @@ public class DisconnectionManager {
 
         System.out.println("[PING SENT] -> Peer " + peerId
                 + " | sent_at_ms=" + sentAtMs);
+
+        return sentAtMs;
     }
 
     private void handlePing(int senderPeerId, String payload) {
@@ -282,20 +706,46 @@ public class DisconnectionManager {
         }
 
         if (!matched) {
-            System.out.println("[PONG IGNORED] Invalid or unmatched timestamp from Peer "
-                    + responderPeerId);
+            System.out.println(
+                    "[PONG IGNORED] Unmatched timestamp from Peer "
+                            + responderPeerId
+            );
             return;
         }
 
         long rtt = System.currentTimeMillis() - echoedTimestamp;
 
-        System.out.println("[PONG RECEIVED] <- Peer " + responderPeerId
-                + " | RTT=" + rtt + " ms");
+        System.out.println(
+                "[PONG RECEIVED] <- Peer " + responderPeerId
+                        + " | RTT=" + rtt + " ms"
+        );
 
-        pongReceivedFrom.add(responderPeerId);
+        synchronized (this) {
+            Set<String> incidentIds =
+                    incidentsByTarget.get(responderPeerId);
 
-        if (checkingPeers.contains(responderPeerId)) {
-            castVote(responderPeerId, false);
+            if (incidentIds == null) {
+                return;
+            }
+
+            for (String incidentId : new HashSet<>(incidentIds)) {
+                TimeoutIncident incident =
+                        timeoutIncidents.get(incidentId);
+
+                if (incident != null
+                        && incident.pingTimestamps.contains(echoedTimestamp)) {
+
+                    incident.resolvedAlive = true;
+
+                    System.out.println(
+                            "[INCIDENT RESOLVED] Peer "
+                                    + responderPeerId
+                                    + " answered PING. Incident "
+                                    + incidentId
+                                    + " will not count toward disconnection."
+                    );
+                }
+            }
         }
     }
 
@@ -439,6 +889,16 @@ public class DisconnectionManager {
         votedForTarget.remove(targetPeerId);
         deadVotes.remove(targetPeerId);
         aliveVotes.remove(targetPeerId);
+
+        Set<String> incidentIds =
+                incidentsByTarget.remove(targetPeerId);
+
+        if (incidentIds != null) {
+            for (String id : incidentIds) {
+                timeoutIncidents.remove(id);
+                resolvedTimeoutIncidents.add(id);
+            }
+        }
     }
 
     private void broadcastReliable(MessageType type, String payload) {
