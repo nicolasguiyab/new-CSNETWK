@@ -79,23 +79,30 @@ public class DisconnectionManager {
         }
 
         System.out.println("[ERROR SENT] " + payload);
-        broadcastReliable(MessageType.ERROR, payload);
+        broadcastReliableExcept(MessageType.ERROR, payload, targetPeerId);
     }
 
     // Reports a timeout for a peer and starts mesh-wide PING/PONG verification.
     public void reportTimeout(int targetPeerId, String reason) {
         PeerSession target = sessionManager.getSession(String.valueOf(targetPeerId));
+
         if (target == null || target.isDisconnected()) {
             System.out.println("[DISCONNECT] Peer " + targetPeerId + " is not available.");
             return;
         }
 
-        String incidentId = Long.toHexString(System.currentTimeMillis());
+        // Do not create another incident if this peer is already being checked.
+        if (!startPingCheck(targetPeerId)) {
+            System.out.println("[TIMEOUT IGNORED] Peer " + targetPeerId
+                    + " already has an active timeout check.");
+            return;
+        }
+
+        String incidentId = java.util.UUID.randomUUID()
+                .toString().replace("-", "").substring(0, 16);
+
         System.out.println("[TIMEOUT REPORTED] Checking reachability of Peer " + targetPeerId);
         sendError("TIMEOUT", targetPeerId, reason, incidentId);
-
-        // Start local PING check (5s timeout + 1 retry)
-        startPingCheck(targetPeerId);
     }
 
     // Handles incoming ERROR, PING, PONG, and DISCONNECT messages.
@@ -149,14 +156,15 @@ public class DisconnectionManager {
         }
     }
 
-    private void startPingCheck(int targetPeerId) {
+    private synchronized boolean startPingCheck(int targetPeerId) {
         PeerSession target = sessionManager.getSession(String.valueOf(targetPeerId));
+
         if (target == null || target.isDisconnected()) {
-            return;
+            return false;
         }
 
         if (checkingPeers.contains(targetPeerId)) {
-            return; // Already pinging this peer
+            return false;
         }
 
         checkingPeers.add(targetPeerId);
@@ -171,6 +179,8 @@ public class DisconnectionManager {
                 onFirstPingTimeout(targetPeerId);
             }
         }, PING_TIMEOUT_MS);
+
+        return true;
     }
 
     private void onFirstPingTimeout(int targetPeerId) {
@@ -252,7 +262,7 @@ public class DisconnectionManager {
                 "{\"action\":\"VOTE\",\"target_peer\":%d,\"voter\":%d,\"vote\":\"%s\"}",
                 targetPeerId, localPeerId, vote
         );
-        broadcastReliable(MessageType.DISCONNECT, payload);
+        broadcastReliableExcept(MessageType.DISCONNECT, payload, targetPeerId);
         checkConsensus(targetPeerId);
     }
 
@@ -279,35 +289,66 @@ public class DisconnectionManager {
         }
     }
 
-    private void checkConsensus(int targetPeerId) {
+    private synchronized void checkConsensus(int targetPeerId) {
         PeerSession target = sessionManager.getSession(String.valueOf(targetPeerId));
+
         if (target == null || target.isDisconnected()) {
             cleanupIncident(targetPeerId);
             return;
         }
 
-        // Count active peers (excluding the suspected target peer)
-        int activeVoters = 0;
-        List<PeerSession> sessions = new ArrayList<>(sessionManager.getAllSessions());
-        for (PeerSession s : sessions) {
-            if (!s.isDisconnected() && s.getManifestPeerId() != targetPeerId) {
-                activeVoters++;
+        // Include only peers that are still considered reachable.
+        Set<Integer> activeVoters = new HashSet<>();
+
+        for (PeerSession session : sessionManager.getAllSessions()) {
+            int peerId = session.getManifestPeerId();
+
+            if (peerId == targetPeerId
+                    || session.isDisconnected()
+                    || hasLocalDeadVote(peerId)) {
+                continue;
+            }
+
+            activeVoters.add(peerId);
+        }
+
+        // Ensure the local peer is counted exactly once.
+        if (localPeerId != targetPeerId) {
+            activeVoters.add(localPeerId);
+        }
+
+        Set<Integer> dead = deadVotes.getOrDefault(targetPeerId, new HashSet<>());
+        Set<Integer> alive = aliveVotes.getOrDefault(targetPeerId, new HashSet<>());
+
+        int deadCount = 0;
+        int aliveCount = 0;
+
+        for (int voterId : activeVoters) {
+            if (dead.contains(voterId)) {
+                deadCount++;
+            }
+            if (alive.contains(voterId)) {
+                aliveCount++;
             }
         }
-        if (localPeerId != targetPeerId) {
-            activeVoters++;
-        }
 
-        int majority = (activeVoters / 2) + 1;
-        int deadCount = deadVotes.containsKey(targetPeerId) ? deadVotes.get(targetPeerId).size() : 0;
-        int aliveCount = aliveVotes.containsKey(targetPeerId) ? aliveVotes.get(targetPeerId).size() : 0;
+        System.out.println("[CONSENSUS CHECK] Peer " + targetPeerId
+                + " | active voters=" + activeVoters
+                + " | dead votes=" + deadCount
+                + " | alive votes=" + aliveCount);
 
-        if (deadCount >= majority) {
+        // Every remaining live peer must confirm the failure.
+        if (!activeVoters.isEmpty() && deadCount == activeVoters.size()) {
             finalizeDisconnect(target);
-        } else if (aliveCount >= majority) {
+        } else if (aliveCount >= (activeVoters.size() / 2) + 1) {
             System.out.println("[CONSENSUS] Peer " + targetPeerId + " is ALIVE.");
             cleanupIncident(targetPeerId);
         }
+    }
+
+    private boolean hasLocalDeadVote(int peerId) {
+        Set<Integer> votes = deadVotes.get(peerId);
+        return votes != null && votes.contains(localPeerId);
     }
 
     private void finalizeDisconnect(PeerSession target) {
@@ -330,6 +371,11 @@ public class DisconnectionManager {
         if (onPeerDisconnected != null) {
             onPeerDisconnected.accept(targetPeerId);
         }
+
+        // Re-check other pending incidents because the active peer count changed.
+        for (Integer pendingTarget : new HashSet<>(checkingPeers)) {
+            checkConsensus(pendingTarget);
+        }
     }
 
     private void cleanupIncident(int targetPeerId) {
@@ -349,6 +395,34 @@ public class DisconnectionManager {
                 } catch (Exception e) {
                     System.out.println("Failed to send " + type + " to Peer " + session.getManifestPeerId() + ": " + e.getMessage());
                 }
+            }
+        }
+    }
+
+    private void broadcastReliableExcept(
+            MessageType type,
+            String payload,
+            int excludedPeerId) {
+
+        List<PeerSession> sessions = new ArrayList<>(sessionManager.getAllSessions());
+
+        for (PeerSession session : sessions) {
+            if (session.isDisconnected()
+                    || session.getManifestPeerId() == excludedPeerId) {
+                continue;
+            }
+
+            try {
+                transport.sendReliableMessage(
+                        type,
+                        payload,
+                        session.getAddress(),
+                        session.getPort()
+                );
+            } catch (Exception e) {
+                System.out.println("Failed to send " + type
+                        + " to Peer " + session.getManifestPeerId()
+                        + ": " + e.getMessage());
             }
         }
     }

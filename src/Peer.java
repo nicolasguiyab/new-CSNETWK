@@ -74,6 +74,7 @@ public class Peer {
     private int currentAge = 0;
     private PendingBuild pendingBuild;
     private GameManager gameManager;
+    private volatile boolean sessionAborted = false;
 
     // AGE_END synchronization
     private final Map<Integer, Integer> ageEndShields = new ConcurrentHashMap<>();
@@ -212,6 +213,11 @@ public class Peer {
 
     private void handleConsensusPeerDisconnected(int peerId) {
         synchronized (stateLock) {
+
+            if (sessionAborted) {
+                return;
+            }
+
             PeerSession session = sessionManager.getSession(String.valueOf(peerId));
             if (session != null && !session.isDisconnected()) {
                 session.markDisconnected();
@@ -221,6 +227,23 @@ public class Peer {
             deferredCardCommits.remove(peerId);
             deferredCardReveals.remove(peerId);
             deferredActionAnnounces.remove(peerId);
+
+            // Abort if the number of active players falls below the minimum.
+            int livePlayers = getLivePeerIds().size();
+
+            if (livePlayers < 3) {
+                sessionAborted = true;
+
+                System.out.println("\n========================================");
+                System.out.println("[SESSION ABORTED]");
+                System.out.println("Only " + livePlayers + " active player(s) remain.");
+                System.out.println("Minimum required players: 3");
+                System.out.println("Game activity has been stopped.");
+                System.out.println("========================================\n");
+
+                stop();
+                return;
+            }
 
             checkHelloBarrierAndStartCeremony();
             if (randomnessCeremony != null) {
@@ -351,6 +374,14 @@ public class Peer {
 
     private void handleTransportMessage(ReceivedMessage received) {
         Message msg = received.getMessage();
+
+        if (sessionAborted) {
+            System.out.println("[SESSION ABORTED] Ignoring "
+                    + msg.getType() + " from Peer "
+                    + msg.getSenderPeerId());
+            return;
+        }
+
         String senderKey = String.valueOf(msg.getSenderPeerId());
         PeerSession session = sessionManager.getSession(senderKey);
 
@@ -2046,6 +2077,12 @@ public class Peer {
 
     private void startFirstDraftTurn() {
         synchronized (stateLock) {
+
+            if (sessionAborted) {
+                System.out.println("[SESSION ABORTED] Cannot start another draft turn.");
+                return;
+            }
+
             if (ringAssignment == null || currentAge != 1) {
                 System.out.println("[DRAFT] Age I is not ready.");
                 return;
@@ -2073,6 +2110,12 @@ public class Peer {
 
     private void chooseAndCommit(int cardNumber, String action) {
         synchronized (stateLock) {
+
+            if (sessionAborted) {
+                System.out.println("[SESSION ABORTED] Cannot perform another game action.");
+                return;
+            }
+
             if (currentAge == 0 || draftManager.getPhase() != DraftManager.Phase.COMMIT) {
                 System.out.println("[DRAFT] No active commitment phase.");
                 return;
