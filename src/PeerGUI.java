@@ -375,7 +375,12 @@ public class PeerGUI extends JFrame {
 
         JPanel item5Bar = new JPanel(new GridLayout(1, 2, 6, 0));
         item5Bar.setOpaque(false);
-        JButton pingCheckBtn = createRusticButton("Check Timeout (PING)", WOOD_MEDIUM, PARCHMENT_LIGHT, 11);
+        JButton pingCheckBtn = createRusticButton(
+                "Check Reachability (PING)",
+                new Color(30, 45, 72),
+                Color.WHITE,
+                11
+        );
         pingCheckBtn.addActionListener(e -> triggerTimeoutCheck());
         JButton sendErrorBtn = createRusticButton("Broadcast ERROR", BTN_IRON, PARCHMENT_LIGHT, 11);
         sendErrorBtn.addActionListener(e -> triggerProtocolError());
@@ -1245,13 +1250,15 @@ public class PeerGUI extends JFrame {
 
     private void triggerTimeoutCheck() {
         Integer targetId = getSelectedSessionPeerId();
+
         if (targetId == null) {
             JOptionPane.showMessageDialog(this,
-                    "Select a peer row in the Mesh Ring tab (or click their seat on the table) first.",
+                    "Select a peer row in the Mesh Ring table first.",
                     "Select Target Peer", JOptionPane.INFORMATION_MESSAGE);
             return;
         }
-        peer.reportPeerTimeout(targetId, "GUI manual timeout check");
+
+        peer.pingPeerForStatus(targetId);
     }
 
     private void triggerProtocolError() {

@@ -4288,6 +4288,18 @@ public class Peer {
         disconnectionManager.reportTimeout(targetPeerId, reason);
     }
 
+    public void pingPeerForStatus(int targetPeerId) {
+
+        if (disconnectionManager == null) {
+            System.out.println(
+                    "[PING CHECK] Session has not started yet."
+            );
+            return;
+        }
+
+        disconnectionManager.pingPeerForStatus(targetPeerId);
+    }
+
     public void sendProtocolError(int targetPeerId, String errorCode, String detail) {
         if (disconnectionManager == null) {
             System.out.println("[ERROR] Session has not started yet.");

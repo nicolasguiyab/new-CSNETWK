@@ -41,6 +41,9 @@ public class DisconnectionManager {
     private final Set<String> resolvedTimeoutIncidents =
             new HashSet<>();
     private final Set<Integer> pongReceivedFrom = new HashSet<>();
+    // Tracks outstanding PING timestamps for each peer.
+    private final Map<Integer, Set<Long>> pendingPingTimestamps =
+            new HashMap<>();
     private final Map<Integer, Set<Long>> pendingPingTimestamps = new HashMap<>();
     private final Set<Integer> votedForTarget = new HashSet<>();
     private final Map<Integer, Set<Integer>> deadVotes = new HashMap<>();
@@ -447,6 +450,60 @@ public class DisconnectionManager {
         finalizeDisconnect(target);
     }
 
+    /**
+     * Sends a diagnostic PING without starting disconnection consensus.
+     * A missing PONG only produces a timeout log. It never disconnects
+     * the selected peer.
+     */
+    public void pingPeerForStatus(int targetPeerId) {
+
+        PeerSession target =
+                sessionManager.getSession(String.valueOf(targetPeerId));
+
+        if (target == null || target.isDisconnected()) {
+            System.out.println(
+                    "[PING CHECK] Peer " + targetPeerId
+                            + " is unavailable."
+            );
+            return;
+        }
+
+        long sentAtMs = sendPing(target);
+
+        System.out.println(
+                "[PING CHECK SENT] Peer " + targetPeerId
+                        + " | sent_at_ms=" + sentAtMs
+        );
+
+        timer.schedule(new TimerTask() {
+            @Override
+            public void run() {
+
+                boolean stillPending;
+
+                synchronized (DisconnectionManager.this) {
+                    Set<Long> timestamps =
+                            pendingPingTimestamps.get(targetPeerId);
+
+                    stillPending = timestamps != null
+                            && timestamps.remove(sentAtMs);
+
+                    if (timestamps != null && timestamps.isEmpty()) {
+                        pendingPingTimestamps.remove(targetPeerId);
+                    }
+                }
+
+                if (stillPending) {
+                    System.out.println(
+                            "[PING CHECK TIMEOUT] Peer " + targetPeerId
+                                    + " did not answer. "
+                                    + "No disconnection was declared."
+                    );
+                }
+            }
+        }, PING_TIMEOUT_MS);
+    }
+
     // Handles incoming ERROR, PING, PONG, and DISCONNECT messages.
     public boolean handleMessage(Message msg) {
         if (msg == null) {
@@ -634,15 +691,22 @@ public class DisconnectionManager {
         castVote(targetPeerId, true); // Vote DEAD
     }
 
-    private long sendPing(PeerSession target) {
+    private synchronized long sendPing(PeerSession target) {
+
         int peerId = target.getManifestPeerId();
         long sentAtMs = System.currentTimeMillis();
 
-        synchronized (pendingPingTimestamps) {
-            pendingPingTimestamps
-                    .computeIfAbsent(peerId, k -> new HashSet<>())
-                    .add(sentAtMs);
+        Set<Long> timestamps =
+                pendingPingTimestamps.computeIfAbsent(
+                        peerId,
+                        k -> new HashSet<>()
+                );
+
+        while (timestamps.contains(sentAtMs)) {
+            sentAtMs++;
         }
+
+        timestamps.add(sentAtMs);
 
         String payload = String.format(
                 Locale.ROOT,
@@ -650,15 +714,22 @@ public class DisconnectionManager {
                 sentAtMs
         );
 
-        sendUnreliablePacket(MessageType.PING, target, payload);
+        sendUnreliablePacket(
+                MessageType.PING,
+                target,
+                payload
+        );
 
-        System.out.println("[PING SENT] -> Peer " + peerId
-                + " | sent_at_ms=" + sentAtMs);
+        System.out.println(
+                "[PING SENT] -> Peer " + peerId
+                        + " | sent_at_ms=" + sentAtMs
+        );
 
         return sentAtMs;
     }
 
     private void handlePing(int senderPeerId, String payload) {
+
         PeerSession sender =
                 sessionManager.getSession(String.valueOf(senderPeerId));
 
@@ -666,11 +737,14 @@ public class DisconnectionManager {
             return;
         }
 
-        long sentAtMs = extractLongField(payload, "sent_at_ms", -1);
+        long sentAtMs =
+                extractLongField(payload, "sent_at_ms", -1);
 
         if (sentAtMs < 0) {
-            System.out.println("[PING ERROR] Invalid PING timestamp from Peer "
-                    + senderPeerId);
+            System.out.println(
+                    "[PING ERROR] Invalid timestamp from Peer "
+                            + senderPeerId
+            );
             return;
         }
 
@@ -680,37 +754,48 @@ public class DisconnectionManager {
                 sentAtMs
         );
 
-        sendUnreliablePacket(MessageType.PONG, sender, pongPayload);
+        sendUnreliablePacket(
+                MessageType.PONG,
+                sender,
+                pongPayload
+        );
 
-        System.out.println("[PONG SENT] -> Peer " + senderPeerId
-                + " | echo_sent_at_ms=" + sentAtMs);
+        System.out.println(
+                "[PONG SENT] -> Peer " + senderPeerId
+                        + " | echo_sent_at_ms=" + sentAtMs
+        );
     }
 
-    private void handlePong(int responderPeerId, String payload) {
+    private synchronized void handlePong(
+            int responderPeerId,
+            String payload) {
+
         long echoedTimestamp =
                 extractLongField(payload, "echo_sent_at_ms", -1);
 
-        boolean matched = false;
-
-        synchronized (pendingPingTimestamps) {
-            Set<Long> timestamps =
-                    pendingPingTimestamps.get(responderPeerId);
-
-            if (timestamps != null) {
-                matched = timestamps.remove(echoedTimestamp);
-
-                if (timestamps.isEmpty()) {
-                    pendingPingTimestamps.remove(responderPeerId);
-                }
-            }
+        if (echoedTimestamp < 0) {
+            System.out.println(
+                    "[PONG ERROR] Invalid timestamp from Peer "
+                            + responderPeerId
+            );
+            return;
         }
 
-        if (!matched) {
+        Set<Long> timestamps =
+                pendingPingTimestamps.get(responderPeerId);
+
+        if (timestamps == null
+                || !timestamps.remove(echoedTimestamp)) {
+
             System.out.println(
                     "[PONG IGNORED] Unmatched timestamp from Peer "
                             + responderPeerId
             );
             return;
+        }
+
+        if (timestamps.isEmpty()) {
+            pendingPingTimestamps.remove(responderPeerId);
         }
 
         long rtt = System.currentTimeMillis() - echoedTimestamp;
@@ -720,32 +805,12 @@ public class DisconnectionManager {
                         + " | RTT=" + rtt + " ms"
         );
 
-        synchronized (this) {
-            Set<String> incidentIds =
-                    incidentsByTarget.get(responderPeerId);
+        // A valid PONG also establishes reachability during an
+        // automatic timeout check, if one is currently running.
+        pongReceivedFrom.add(responderPeerId);
 
-            if (incidentIds == null) {
-                return;
-            }
-
-            for (String incidentId : new HashSet<>(incidentIds)) {
-                TimeoutIncident incident =
-                        timeoutIncidents.get(incidentId);
-
-                if (incident != null
-                        && incident.pingTimestamps.contains(echoedTimestamp)) {
-
-                    incident.resolvedAlive = true;
-
-                    System.out.println(
-                            "[INCIDENT RESOLVED] Peer "
-                                    + responderPeerId
-                                    + " answered PING. Incident "
-                                    + incidentId
-                                    + " will not count toward disconnection."
-                    );
-                }
-            }
+        if (checkingPeers.contains(responderPeerId)) {
+            castVote(responderPeerId, false);
         }
     }
 
