@@ -36,6 +36,8 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.EnumMap;
+import java.util.Set;
 import javax.swing.BorderFactory;
 import javax.swing.Box;
 import javax.swing.BoxLayout;
@@ -73,6 +75,8 @@ import javax.swing.table.JTableHeader;
 import lobby.PeerInfo;
 import scoring.ScoringManager;
 import session.PeerSession;
+import data.Card;
+import data.ResourceProduction;
 
 public class PeerGUI extends JFrame {
 
@@ -139,6 +143,11 @@ public class PeerGUI extends JFrame {
     private JTextArea consoleLogArea;
     private Timer refreshTimer;
     private boolean winnerDialogShown = false;
+
+    // Player Resources window
+    private JDialog resourcesDialog;
+    private DefaultTableModel resourcesTableModel;
+    private JTable resourcesTable;
 
     public PeerGUI(Peer peer, String roomCode) {
         this.peer = peer;
@@ -448,11 +457,41 @@ public class PeerGUI extends JFrame {
         ringSeatsLabel.setForeground(GOLD_BRIGHT);
         ringSeatsLabel.setFont(new Font("SansSerif", Font.BOLD, 12));
 
-        JButton startTurnBtn = createRusticButton("\u25B6 Start Age I Turn 1", BTN_ROYAL, Color.WHITE, 11);
+        // Resources button
+        JButton resourcesBtn = createRusticButton(
+                "\u25A6 Resources",
+                BTN_GOLD,
+                Color.WHITE,
+                11
+        );
+
+        resourcesBtn.setToolTipText(
+                "View every player's resource production"
+        );
+
+        resourcesBtn.addActionListener(e -> showResourcesDialog());
+
+// Start turn button
+        JButton startTurnBtn = createRusticButton(
+                "\u25B6 Start Age I Turn 1",
+                BTN_ROYAL,
+                Color.WHITE,
+                11
+        );
+
         startTurnBtn.addActionListener(e -> peer.guiStartDraftTurn());
 
+// Group the two controls
+        JPanel turnControls = new JPanel(
+                new FlowLayout(FlowLayout.RIGHT, 6, 0)
+        );
+
+        turnControls.setOpaque(false);
+        turnControls.add(resourcesBtn);
+        turnControls.add(startTurnBtn);
+
         topStrip.add(ringSeatsLabel, BorderLayout.CENTER);
-        topStrip.add(startTurnBtn, BorderLayout.EAST);
+        topStrip.add(turnControls, BorderLayout.EAST);
         panel.add(topStrip, BorderLayout.NORTH);
 
         // Center 3 Big Tactile Tabletop Action Buttons
@@ -547,6 +586,342 @@ public class PeerGUI extends JFrame {
 
         return panel;
     }
+
+
+    /**
+     * Opens the player resources window.
+     */
+    private void showResourcesDialog() {
+
+        // Reuse the existing window if it is already open.
+        if (resourcesDialog != null
+                && resourcesDialog.isDisplayable()) {
+
+            refreshResourcesTable();
+            resourcesDialog.setVisible(true);
+            resourcesDialog.toFront();
+            return;
+        }
+
+        resourcesDialog = new JDialog(
+                this,
+                "7WD - Player Resources",
+                false
+        );
+
+        resourcesDialog.setDefaultCloseOperation(
+                JDialog.DISPOSE_ON_CLOSE
+        );
+
+        resourcesDialog.setSize(1120, 440);
+        resourcesDialog.setMinimumSize(
+                new Dimension(900, 340)
+        );
+
+        resourcesDialog.setLocationRelativeTo(this);
+
+        JPanel root = new JPanel(new BorderLayout(8, 8));
+        root.setBackground(WOOD_DARK);
+        root.setBorder(new EmptyBorder(12, 14, 12, 14));
+
+        JLabel heading = new JLabel(
+                "Player Resource Production & Trading Availability"
+        );
+
+        heading.setForeground(GOLD_BRIGHT);
+        heading.setFont(new Font("Serif", Font.BOLD, 17));
+
+        root.add(heading, BorderLayout.NORTH);
+
+        String[] columns = {
+                "Player",
+                "Wood (fixed / trade)",
+                "Stone (fixed / trade)",
+                "Clay (fixed / trade)",
+                "Ore (fixed / trade)",
+                "Glass (fixed / trade)",
+                "Papyrus (fixed / trade)",
+                "Textile (fixed / trade)",
+                "Flexible Production"
+        };
+
+        resourcesTableModel = new DefaultTableModel(
+                columns, 0
+        ) {
+            @Override
+            public boolean isCellEditable(int row, int column) {
+                return false;
+            }
+        };
+
+        resourcesTable = new JTable(resourcesTableModel);
+
+        styleRusticTable(resourcesTable);
+
+        resourcesTable.setFillsViewportHeight(true);
+        resourcesTable.setAutoResizeMode(
+                JTable.AUTO_RESIZE_ALL_COLUMNS
+        );
+
+        resourcesTable.getTableHeader()
+                .setReorderingAllowed(false);
+
+        resourcesTable.setRowHeight(30);
+
+        resourcesTable.getColumnModel()
+                .getColumn(0).setPreferredWidth(130);
+
+        for (int column = 1; column <= 7; column++) {
+            resourcesTable.getColumnModel()
+                    .getColumn(column)
+                    .setPreferredWidth(112);
+        }
+
+        resourcesTable.getColumnModel()
+                .getColumn(8).setPreferredWidth(220);
+
+        JPanel tablePanel = new JPanel(new BorderLayout());
+        tablePanel.setBackground(PARCHMENT_LIGHT);
+        tablePanel.setBorder(
+                new LineBorder(GOLD_ANTIQUE, 2)
+        );
+
+        tablePanel.add(
+                wrapRusticScrollPane(resourcesTable),
+                BorderLayout.CENTER
+        );
+
+        root.add(tablePanel, BorderLayout.CENTER);
+
+        JLabel explanation = new JLabel(
+                "Fixed = guaranteed production per turn  |  "
+                        + "Trade = currently offerable to neighbors  |  "
+                        + "Flexible = choose one listed resource when paying a cost"
+        );
+
+        explanation.setForeground(PARCHMENT_MID);
+        explanation.setFont(
+                new Font("SansSerif", Font.PLAIN, 11)
+        );
+
+        root.add(explanation, BorderLayout.SOUTH);
+
+        resourcesDialog.setContentPane(root);
+        resourcesDialog.setVisible(true);
+
+        refreshResourcesTable();
+    }
+
+
+    /**
+     * Refreshes resource data for every player.
+     */
+    private void refreshResourcesTable() {
+
+        if (resourcesDialog == null
+                || !resourcesDialog.isDisplayable()
+                || resourcesTableModel == null
+                || !resourcesDialog.isVisible()) {
+            return;
+        }
+
+        resourcesTableModel.setRowCount(0);
+
+        GameManager gameManager = peer.getGameManager();
+
+        if (gameManager == null
+                || gameManager.getAllPlayerStates().isEmpty()) {
+
+            resourcesTableModel.addRow(
+                    new Object[]{
+                            "Waiting for game session",
+                            "-", "-", "-", "-", "-", "-", "-", "-"
+                    }
+            );
+
+            return;
+        }
+
+        List<Integer> playerIds = new ArrayList<>(
+                gameManager.getAllPlayerStates().keySet()
+        );
+
+        // Display players in seating order.
+        RingAssignment ring = peer.getRingAssignment();
+
+        if (ring != null) {
+            playerIds.sort(Comparator.comparingInt(id -> {
+                int seat = ring.getSeatForPeer(id);
+
+                return seat >= 0
+                        ? seat
+                        : Integer.MAX_VALUE;
+            }));
+        } else {
+            playerIds.sort(Integer::compareTo);
+        }
+
+        ResourceType[] resources = {
+                ResourceType.WOOD,
+                ResourceType.STONE,
+                ResourceType.CLAY,
+                ResourceType.ORE,
+                ResourceType.GLASS,
+                ResourceType.PAPYRUS,
+                ResourceType.TEXTILE
+        };
+
+        for (int peerId : playerIds) {
+
+            PlayerState playerState =
+                    gameManager.getPlayerState(peerId);
+
+            if (playerState == null) {
+                continue;
+            }
+
+            WonderBoard board =
+                    peer.getWonderBoardForPeer(peerId);
+
+            Map<ResourceType, Integer> fixedProduction =
+                    playerState.getFixedProduction(null, board);
+
+            Map<ResourceType, Integer> tradeableProduction =
+                    calculateTradeableProduction(
+                            playerState, board
+                    );
+
+            Object[] row = new Object[9];
+
+            row[0] = resolvePlayerDisplayName(peerId);
+
+            for (int i = 0; i < resources.length; i++) {
+
+                ResourceType resource = resources[i];
+
+                int fixed = fixedProduction.getOrDefault(
+                        resource, 0
+                );
+
+                int tradeable = tradeableProduction.getOrDefault(
+                        resource, 0
+                );
+
+                row[i + 1] = fixed + " / " + tradeable;
+            }
+
+            row[8] = formatFlexibleProduction(playerState);
+
+            resourcesTableModel.addRow(row);
+        }
+    }
+
+
+    /**
+     * Calculates how many resources each player can offer
+     * to their neighbors.
+     */
+    private Map<ResourceType, Integer> calculateTradeableProduction(
+            PlayerState playerState,
+            WonderBoard wonderBoard) {
+
+        Map<ResourceType, Integer> tradeable =
+                new EnumMap<>(ResourceType.class);
+
+        for (ResourceType resource : ResourceType.values()) {
+            tradeable.put(resource, 0);
+        }
+
+        // Wonder starting resource.
+        if (wonderBoard != null
+                && wonderBoard.getStartingResource() != null) {
+
+            tradeable.merge(
+                    wonderBoard.getStartingResource(),
+                    1,
+                    Integer::sum
+            );
+        }
+
+        // Production from built cards.
+        for (Card card : playerState.getBuiltCardDetails()) {
+
+            ResourceProduction production =
+                    card.getResourceProduction();
+
+            if (!production.isTradable()) {
+                continue;
+            }
+
+            // Fixed production.
+            for (Map.Entry<ResourceType, Integer> entry
+                    : production.getFixedProduction().entrySet()) {
+
+                tradeable.merge(
+                        entry.getKey(),
+                        entry.getValue(),
+                        Integer::sum
+                );
+            }
+
+            // Flexible production options.
+            for (ResourceType option
+                    : production.getFlexibleProduction()) {
+
+                tradeable.merge(
+                        option,
+                        1,
+                        Integer::sum
+                );
+            }
+        }
+
+        return tradeable;
+    }
+
+
+    /**
+     * Displays flexible production choices.
+     */
+    private String formatFlexibleProduction(
+            PlayerState playerState) {
+
+        List<Set<ResourceType>> options =
+                playerState.getFlexibleProduction(null);
+
+        if (options.isEmpty()) {
+            return "None";
+        }
+
+        StringBuilder result = new StringBuilder();
+
+        for (Set<ResourceType> optionSet : options) {
+
+            if (result.length() > 0) {
+                result.append(" | ");
+            }
+
+            boolean first = true;
+
+            for (ResourceType resource : ResourceType.values()) {
+
+                if (optionSet.contains(resource)) {
+
+                    if (!first) {
+                        result.append(" / ");
+                    }
+
+                    result.append(resource.name());
+                    first = false;
+                }
+            }
+        }
+
+        return result.length() == 0
+                ? "None"
+                : result.toString();
+    }
+
 
     /**
      * Custom rustic gaming tabletop arena with aged oak planks, oval
@@ -1142,6 +1517,9 @@ public class PeerGUI extends JFrame {
                 });
             }
         }
+
+        // Keep the resource window synchronized with the game.
+        refreshResourcesTable();
 
         // Check if ScoringManager has finished the game and show the Winner Screen automatically
         ScoringManager sm = resolveScoringManager();

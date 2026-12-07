@@ -2088,6 +2088,17 @@ public class Peer {
                 return;
             }
 
+            // Prevent accidentally restarting the draft after it has begun.
+            if (draftManager.getCurrentAge() != 0
+                    || draftManager.getPhase() != DraftManager.Phase.IDLE) {
+
+                System.out.println(
+                        "[DRAFT] Age I Turn 1 has already been started. "
+                                + "Ignoring duplicate start request."
+                );
+                return;
+            }
+
             Set<Integer> activePeerIds = new HashSet<>();
             activePeerIds.add(localManifestPeerId);
 
