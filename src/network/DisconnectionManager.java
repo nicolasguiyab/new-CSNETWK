@@ -44,7 +44,7 @@ public class DisconnectionManager {
     // Tracks outstanding PING timestamps for each peer.
     private final Map<Integer, Set<Long>> pendingPingTimestamps =
             new HashMap<>();
-    private final Map<Integer, Set<Long>> pendingPingTimestamps = new HashMap<>();
+    private final Map<Integer, Set<Long>> TimeoutPingTimestamps = new HashMap<>();
     private final Set<Integer> votedForTarget = new HashSet<>();
     private final Map<Integer, Set<Integer>> deadVotes = new HashMap<>();
     private final Map<Integer, Set<Integer>> aliveVotes = new HashMap<>();
