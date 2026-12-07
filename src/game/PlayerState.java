@@ -101,17 +101,54 @@ public class PlayerState {
     public int getTotalShields(WonderBoard wonderBoard) {
         int shields = 0;
 
+        System.out.println("Built cards: " + builtCards);
+        System.out.println("Completed Wonder stages: " + completedWonderStages);
+
+        // Check shields from built cards.
         for (Card card : builtCardDetails.values()) {
-            shields += extractShields(card.getEffectText());
+            int cardShields = extractShields(card.getEffectText());
+
+            System.out.println(
+                    "[CARD SHIELD] " + card.getName()
+                            + " | Effect: " + card.getEffectText()
+                            + " | Shields: " + cardShields
+            );
+
+            shields += cardShields;
         }
 
+        // Check shields from completed Wonder stages.
         if (wonderBoard != null) {
+            System.out.println(
+                    "[WONDER DEBUG] " + wonderBoard.getBoardName()
+                            + " Side " + wonderBoard.getSide()
+            );
+
             for (WonderStage stage : wonderBoard.getStages()) {
-                if (stage.getStageIndex() <= completedWonderStages) {
-                    shields += extractShields(stage.getEffectText());
+                boolean completed =
+                        stage.getStageIndex() <= completedWonderStages;
+
+                int stageShields =
+                        extractShields(stage.getEffectText());
+
+                System.out.println(
+                        "[WONDER STAGE] Index=" + stage.getStageIndex()
+                                + " | Completed=" + completed
+                                + " | Effect=" + stage.getEffectText()
+                                + " | Shields=" + stageShields
+                );
+
+                if (completed) {
+                    shields += stageShields;
                 }
             }
+        } else {
+            System.out.println("[WONDER DEBUG] No Wonder board found.");
         }
+
+        System.out.println(
+                "[SHIELD TOTAL] Peer " + peerId + " = " + shields
+        );
 
         return shields;
     }
@@ -120,11 +157,18 @@ public class PlayerState {
         if (effectText == null || effectText.isBlank()) {
             return 0;
         }
-        Matcher m = Pattern.compile("(\\d+)\\s+[Ss]hield").matcher(effectText);
+
+        Matcher m = Pattern.compile(
+                "(\\d+)\\s+(?:Military\\s+)?Shields?",
+                Pattern.CASE_INSENSITIVE
+        ).matcher(effectText);
+
         int sum = 0;
+
         while (m.find()) {
             sum += Integer.parseInt(m.group(1));
         }
+
         return sum;
     }
 
