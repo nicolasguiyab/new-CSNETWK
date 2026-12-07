@@ -434,20 +434,51 @@ public class DisconnectionManager {
     // Called when this peer's reliable channel to another peer
 // has independently exceeded RETRY_MAX.
     public void reportTimeout(int targetPeerId, String reason) {
+
         PeerSession target =
                 sessionManager.getSession(String.valueOf(targetPeerId));
 
         if (target == null || target.isDisconnected()) {
+            System.out.println(
+                    "[TIMEOUT IGNORED] Peer "
+                            + targetPeerId + " is unavailable."
+            );
             return;
         }
 
+        // Prevent duplicate timeout checks for the same peer.
+        if (checkingPeers.contains(targetPeerId)) {
+            System.out.println(
+                    "[TIMEOUT IGNORED] Peer "
+                            + targetPeerId
+                            + " already has an active timeout check."
+            );
+            return;
+        }
+
+        // Generate a 16-character hexadecimal incident ID.
+        String incidentId = java.util.UUID.randomUUID()
+                .toString()
+                .replace("-", "")
+                .substring(0, 16);
+
         System.out.println(
-                "[CHANNEL FAILURE CONFIRMED] Peer "
-                        + targetPeerId
-                        + " | " + reason
+                "[TIMEOUT REPORTED] Peer " + targetPeerId
+                        + " | Reason: " + reason
+                        + " | Incident: " + incidentId
         );
 
-        finalizeDisconnect(target);
+        // Report the timeout to the other peers.
+        sendError(
+                "TIMEOUT",
+                targetPeerId,
+                reason,
+                incidentId
+        );
+
+        // Perform PING/PONG verification with one retry.
+        // Do NOT disconnect the target here.
+        startPingCheck(targetPeerId);
     }
 
     /**
